@@ -721,6 +721,85 @@ def pairwise_distance_dist(sched: IntArr, sample_pairs: int = 20000,
             "iqr": float(q[3] - q[1])}
 
 
+# 全組み合わせのハミング距離で、1 回の行列積に使う要素数の上限（行数 × 列数）。float32 で約 80 MB
+_PAIR_BLOCK_ELEMS = 20_000_000
+
+
+def hamming_histogram_all_pairs(sched: IntArr) -> npt.NDArray[np.int64]:
+    """全組み合わせ（i < j）の個票間ハミング距離のヒストグラム
+
+    個票を one-hot（スロット × 活動）にすると、2 人の one-hot の内積が「活動が一致するスロットの数」になる。
+    行のブロックごとに、自分より後ろの行との内積を行列積で計算し、距離 = スロット数 − 一致数を数える。
+    N = 56,000 人（約 16 億組）で約 14 秒（M5 Pro の CPU）。
+
+    Args:
+        sched: 個票 (N, T)、値は活動の番号 0..n_act-1
+
+    Returns:
+        hist (T + 1,)。hist[k] はスロット k 個で活動が違う組の数。合計は N(N-1)/2
+    """
+    sched = np.asarray(sched, dtype=np.int64)
+    n, n_slot = sched.shape
+    n_act = int(sched.max()) + 1 if n else 1
+    onehot = np.zeros((n, n_slot * n_act), dtype=np.float32)        # 一致数 ≤ T なので float32 で厳密
+    onehot[np.arange(n)[:, None], np.arange(n_slot)[None, :] * n_act + sched] = 1.0
+    hist = np.zeros(n_slot + 1, dtype=np.int64)
+    block = max(1, _PAIR_BLOCK_ELEMS // max(n, 1))
+    for start in range(0, n, block):
+        stop = min(start + block, n)
+        match = onehot[start:stop] @ onehot[start:].T                # (b, n − start)、列 0 が行 start
+        dist = n_slot - np.rint(match).astype(np.int64)
+        b = stop - start
+        upper = np.triu(np.ones((b, b), dtype=bool), k=1)            # ブロック内は j > i だけ
+        hist += np.bincount(dist[:, :b][upper], minlength=n_slot + 1)
+        hist += np.bincount(dist[:, b:].ravel(), minlength=n_slot + 1)
+    return hist
+
+
+def pairwise_distance_exact(sched: IntArr) -> dict:
+    """個票間ハミング距離の分布を、全組み合わせ（i < j）から厳密に求める
+
+    pairwise_distance_dist（組を無作為に引く）と同じ量・同じ key を返す。違いは組の抜き出しの雑音が無いこと。
+    距離は 1/T 刻みの値なので、分位点はヒストグラムの累積が p 以上になる最小の距離にする
+    （np.quantile の method="inverted_cdf" と同じ）。
+
+    Args:
+        sched: 個票 (N, T)。N ≥ 2
+
+    Returns:
+        mean・std・p05・q25・median・q75・p95・iqr。距離は活動が違うスロットの割合（0〜1）
+    """
+    hist = hamming_histogram_all_pairs(sched)
+    dist = np.arange(len(hist), dtype=np.float64) / (len(hist) - 1)
+    prob = hist / hist.sum()
+    mean = float((dist * prob).sum())
+    std = float(np.sqrt(((dist - mean) ** 2 * prob).sum()))
+    cdf = np.cumsum(prob)
+    q = {p: float(dist[np.searchsorted(cdf, p)]) for p in (0.05, 0.25, 0.5, 0.75, 0.95)}
+    return {"mean": mean, "std": std, "p05": q[0.05], "q25": q[0.25], "median": q[0.5],
+            "q75": q[0.75], "p95": q[0.95], "iqr": q[0.75] - q[0.25]}
+
+
+def group_hamming_mean_exact(sched: IntArr, groups: IntArr, n_groups: int) -> FloatArr:
+    """群ごとに、群の中の全組み合わせの個票間ハミング距離の平均
+
+    Args:
+        sched: 個票 (N, T)
+        groups: 群の番号 (N,)
+        n_groups: 群の数
+
+    Returns:
+        (n_groups,)。個票が 2 人未満の群は NaN
+    """
+    sched, groups = np.asarray(sched), np.asarray(groups)
+    out = np.full(n_groups, np.nan)
+    for d in range(n_groups):
+        sub = sched[groups == d]
+        if len(sub) >= 2:
+            out[d] = pairwise_distance_exact(sub)["mean"]
+    return out
+
+
 def group_dispersion(sched: IntArr, groups: IntArr, n_groups: int,
                      sample_pairs: int = 4000, seed: int = 0) -> pd.DataFrame:
     """群内のばらつき。条件付けが強すぎて群内が潰れていないかを見る。"""
