@@ -453,6 +453,42 @@ def test_dispersion(sched):
           f"IQR={dr['iqr']:.3f}, 複製集合=0)")
 
 
+def test_dispersion_exact(sched):
+    """(13b) 全組み合わせのハミング距離が、素朴な二重ループと厳密に一致すること（ブロックの境目を含む）。"""
+    small = sched[:300]
+    n = len(small)
+    naive = np.zeros(small.shape[1] + 1, dtype=np.int64)
+    for i in range(n):
+        naive += np.bincount((small[i] != small[i + 1:]).sum(axis=1), minlength=small.shape[1] + 1)
+    old = im._PAIR_BLOCK_ELEMS
+    try:
+        for elems in (old, 7 * n, n):                    # ブロック 1 行・7 行（端数あり）・全行
+            im._PAIR_BLOCK_ELEMS = elems
+            assert (im.hamming_histogram_all_pairs(small) == naive).all(), elems
+    finally:
+        im._PAIR_BLOCK_ELEMS = old
+    assert naive.sum() == n * (n - 1) // 2
+
+    ex = im.pairwise_distance_exact(small)
+    d = np.concatenate([(small[i] != small[i + 1:]).mean(axis=1) for i in range(n)])
+    assert abs(ex["mean"] - d.mean()) < 1e-12 and abs(ex["std"] - d.std()) < 1e-12
+    for key, p in (("q25", 0.25), ("median", 0.5), ("q75", 0.75)):
+        assert ex[key] == np.quantile(d, p, method="inverted_cdf"), key
+    # 抜き出し版と同じ量を測っている（2 万組の雑音の幅の内）
+    smp = im.pairwise_distance_dist(small, 20000, seed=0)
+    assert abs(smp["mean"] - ex["mean"]) < 0.005, (smp["mean"], ex["mean"])
+
+    groups = np.arange(n) % 3
+    gm = im.group_hamming_mean_exact(small, groups, 4)
+    assert np.isnan(gm[3])                               # 個票の無い群は NaN
+    for g in range(3):
+        assert abs(gm[g] - im.pairwise_distance_exact(small[groups == g])["mean"]) < 1e-12
+    clone = np.repeat(small[:1], 10, axis=0)
+    assert im.pairwise_distance_exact(clone)["mean"] == 0.0
+    print(f"  (13b) 全組み合わせのハミング距離: OK  (平均={ex['mean']:.4f} 抜き出し={smp['mean']:.4f}, "
+          f"IQR={ex['iqr']:.4f})")
+
+
 def test_bigram(sched):
     """(14) ★bigram。定義（対角の扱い）で値が変わることを明示的に確認。"""
     n_act = 12
@@ -573,6 +609,7 @@ def main():
     test_compare_tables(sched)
     test_null_band(sched)
     test_dispersion(sched)
+    test_dispersion_exact(sched)
     test_bigram(sched)
     test_memorization(sched)
     test_group_reweight(sched)

@@ -52,3 +52,7 @@ jobs/local.env
 # PBS がジョブ投入ディレクトリに吐く標準出力・標準エラー
 dt_*.o[0-9]*
 dt_*.e[0-9]*
+
+# 60QA の写しと進捗スライドの数値（手元だけで使う）
+QA60_questions.md
+report_slides/
