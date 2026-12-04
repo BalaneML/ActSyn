@@ -177,6 +177,10 @@ def test_paths() -> None:
             == "_lam0.01_lr0.001_steps1000_cpu")
     assert (s2.run_dir(43, "fold2", s2.variant_tag(0.01, device="cpu")).name
             == "stage2_lstm_time_learned_h64_wd0.01_lam0.01_mse_cpu_s43_fold2")
+    # 群の数: 既定の 7 は印なし、それ以外は step 数の後ろに _dsub{値}
+    assert s2.variant_tag(0.01, device="cpu", d_sub=s2.D_SUB) == "_lam0.01_mse_cpu"
+    assert (s2.variant_tag(0.01, steps=1000, lr_cond=1e-3, lr_time=1e-3, lr_rest=1e-3, weight_decay=0.01,
+                           device="cpu", d_sub=28) == "_lam0.01_mse_lr0.001_steps1000_dsub28_s2wd0.01_cpu")
     try:
         s2.device_tag("tpu")
         raise AssertionError("未知の計算場所で例外が出ない")

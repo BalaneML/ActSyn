@@ -261,7 +261,7 @@ uv run python src/models/LSTM_Aggregate/stage2_agg.py --judge --lam 0.01 \
     --lr-cond 1e-3 --lr-time 1e-3 --lr-rest 1e-3 --steps 1000                         # J1〜J6
 ```
 
-- 1 回の更新で 7 群 × 256 本を生成し、集計損失 `l_agg` とリハーサル `l_reh`（ATUS の交差エントロピー）の勾配を足して AdamW を 1 歩進める。早期終了は使わず、判定には最終 step を使う。
+- 1 回の更新で 7 群 × 256 本を生成し（`--d-sub 28` で教師の全群。保存名に `_dsub28` が付く）、集計損失 `l_agg` とリハーサル `l_reh`（ATUS の交差エントロピー）の勾配を足して AdamW を 1 歩進める。早期終了は使わず、判定には最終 step を使う。
 - コードの既定（学習率 cond・time 1e-4、その他 1e-5、300 step）は、2026-10-08 に結果を見る前に固定した値である。種 42 では `rate_mse_split` が 1.43e-3 で止まった。止めていたのは学習率 × step で決まる重みの移動量の上限だったので、2026-10-09 から学習率 1e-3・1000 step で回している。
 - 既定と違う学習率・step 数は保存名に入る（例：`_lam0.01_lr0.001_steps1000`）ので、既定の結果を上書きしない。
 - `--cell gru_minimal` を付けると、同じ手順を `GRU_Minimal` に当てる（判定・図も同じフラグ）。保存名の頭は `stage2_gru_minimal` になり、`GRU_Aggregate` の `stage2_gru_` とは分かれる。

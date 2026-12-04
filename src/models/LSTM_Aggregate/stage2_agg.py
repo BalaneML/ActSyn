@@ -72,6 +72,8 @@ flowchart TD
         --tau V          Gumbel-softmax の温度 τ（既定 1.0）。既定以外は保存先に _tau{V}
         --bptt K         K スロットごとに履歴の勾配を切る。0 は切らない（既定）。既定以外は保存先に _bptt{K}
         --steps / --d-sub / --n / --lr-cond / --lr-time / --lr-rest  学習の設定（既定は下の定数）
+        --d-sub K        1 更新で使う群の数（既定 7）。教師の群の数以上なら全群（E1 は 28 群、E2 は 24 群）。
+                         既定以外は保存先に _dsub{K}
         --agg-loss K     集計損失 mse（既定）/ split。mse は保存先に _mse、split は印なし（旧来の名前のまま）
         --weight-decay W Stage 2 の AdamW の weight decay（既定 0）。2 次元以上のパラメータだけに掛ける。
                          0 以外は保存先に _s2wd{W}
@@ -89,7 +91,7 @@ flowchart TD
     data/processed/aggregates/stage2_{セル}{Stage1}{変種}{種}_{実行}.csv           採点（GRU と同じ縦持ち）
     outputs/generated/stage2_{セル}{Stage1}{変種}{種}_{実行}_rates.npz             評価のプールの時刻別行動者率 (28, 12, 96)
         {セル} = lstm / gru_minimal、{Stage1} = _time_learned_h64_wd0.01、
-        {変種} = _lam{λ}[_mse][_tau{τ}][_bptt{K}][_lr{値}][_steps{N}][_s2wd{W}][_cpu|_cuda]（E0 は空）、
+        {変種} = _lam{λ}[_mse][_tau{τ}][_bptt{K}][_lr{値}][_steps{N}][_dsub{K}][_s2wd{W}][_cpu|_cuda]（E0 は空）、
         {種} は 42 なら空・それ以外は _s{seed}、{実行} = zeroshot / all / fold{K}
 """
 import argparse
@@ -386,15 +388,18 @@ def device_tag(device: str) -> str:
 
 def variant_tag(lam: float, tau: float = TAU, bptt: int = BPTT, steps: int = STEPS, lr_cond: float = LR_COND,
                 lr_time: float = LR_TIME, lr_rest: float = LR_REST, weight_decay: float = WEIGHT_DECAY,
-                agg_loss: str = AGG_LOSS, device: str = DEVICE) -> str:
-    """Stage 2 の設定の印（例: _lam0.01_mse、_lam0.01_tau0.5_bptt8、_lam0.01_mse_lr0.001_steps1000_s2wd0.01_cpu）
+                agg_loss: str = AGG_LOSS, device: str = DEVICE, d_sub: int = D_SUB) -> str:
+    """Stage 2 の設定の印（例: _lam0.01_mse、_lam0.01_tau0.5_bptt8、_lam0.01_mse_lr0.001_steps1000_s2wd0.01_cpu、
+    _lam0.01_mse_lr0.001_steps1000_dsub28_cpu）
 
     Note:
-        1. τ・bptt・学習率・step 数・weight decay は既定と違うときだけ書く（既定の結果の名前を変えないため）
+        1. τ・bptt・学習率・step 数・群の数・weight decay は既定と違うときだけ書く（既定の結果の名前を変えないため）
         2. 学習率は 3 群が同じなら _lr{値}、違えば _lr{cond}-{time}-{rest}
         3. ★学習率と step 数を印に入れないと、設定を変えた実行が既定の ckpt・CSV を上書きする
         4. ★集計損失だけは 1 の例外で、既定の mse のときに _mse を付け、split のときは付けない。
            2026-10-12 までの結果（split）の名前を変えず、mse の実行がそれを上書きしないため
+        5. 群の数の印 _dsub{N} は、渡した d_sub の値をそのまま書く。1 step で引く群は min(d_sub, 教師の群の数)
+           なので、_dsub28 は E1 では 28 群、E2 では 24 群（教師のすべての群）になる
 
     Args:
         lam: リハーサルの重み λ
@@ -408,6 +413,7 @@ def variant_tag(lam: float, tau: float = TAU, bptt: int = BPTT, steps: int = STE
             （Stage 1 の印 _wd0.01 と区別するため s2 を付ける）
         agg_loss: 集計損失 mse / split, default=AGG_LOSS="mse"
         device: 学習した計算場所, default=DEVICE。印は device_tag（mps は印なし）で、いちばん後ろに付ける
+        d_sub: 1 更新で使う群の数, default=D_SUB=7。印は _dsub{値}（step 数の後ろ）
 
     Returns:
         印の文字列
@@ -426,6 +432,8 @@ def variant_tag(lam: float, tau: float = TAU, bptt: int = BPTT, steps: int = STE
         tag += f"_lr{lr_cond:g}" if same else f"_lr{lr_cond:g}-{lr_time:g}-{lr_rest:g}"
     if steps != STEPS:
         tag += f"_steps{steps}"
+    if d_sub != D_SUB:
+        tag += f"_dsub{d_sub}"
     if weight_decay != WEIGHT_DECAY:
         tag += f"_s2wd{weight_decay:g}"
     return tag + device_tag(device)
@@ -725,7 +733,7 @@ def run(seed: int, fold: int | None, zero_shot: bool, lam: float = LAM, tau: flo
     tgt = st.load_stula_targets()
     name = run_name(zero_shot, fold)
     variant = "" if zero_shot else variant_tag(lam, tau, bptt, steps, lr_cond, lr_time, lr_rest, weight_decay,
-                                               agg_loss, device)
+                                               agg_loss, device, d_sub)
     folds = gs2.fold_masks(tgt)
     if zero_shot:
         model = load_pretrained(seed, cell, device)
@@ -764,7 +772,7 @@ def step_curve(seed: int, run_: str, variant: str, steps: int, cell: str = CELL,
     Note:
         1. step 0 は Pre-trained。評価のプールは evaluate と同じ（群あたり EVAL_N 本・乱数 EVAL_SEED）
         2. 採点は軸 1（教師への適合）だけ（gs2.score_pool の full=False）。系列・公表表は測らない
-        3. ★history.csv の rate_mae（その step の 7 群・256 本、更新前）とは別の量。こちらは全群・2,000 本で、
+        3. ★history.csv の rate_mae（その step の d_sub 群・256 本、更新前）とは別の量。こちらは全群・2,000 本で、
            最終 step の値は採点の CSV の rate_mae と一致する
         4. E2（run_ = fold{K}）では in-teacher と held-out の両方の行が入る
 
@@ -860,15 +868,17 @@ def reference_rows(variant: str, cell: str = CELL) -> list[dict[str, Any]]:
 
 def judge(lam: float = LAM, tau: float = TAU, bptt: int = BPTT, steps: int = STEPS, lr_cond: float = LR_COND,
           lr_time: float = LR_TIME, lr_rest: float = LR_REST, cell: str = CELL,
-          weight_decay: float = WEIGHT_DECAY, agg_loss: str = AGG_LOSS, device: str = DEVICE) -> pd.DataFrame:
+          weight_decay: float = WEIGHT_DECAY, agg_loss: str = AGG_LOSS, device: str = DEVICE,
+          d_sub: int = D_SUB) -> pd.DataFrame:
     """E0〜E2 の CSV から J1〜J6 を判定する（GRU の stage2.judge と同じ規則・同じ比較先の DDPM の値）
 
     Note:
         1. 判定の後に MAE・JSD の参考行（reference_rows）を足して、同じ CSV に書き直す
         2. 判定するモデルの値の列の名前は cell（lstm / gru_minimal）
         3. device は E1・E2 を学習した計算場所（保存名の印）。E0 は計算場所によらず共有の CSV を読む
+        4. d_sub は E1・E2 を学習したときの --d-sub の値（保存名の印 _dsub{値}）
     """
-    variant = variant_tag(lam, tau, bptt, steps, lr_cond, lr_time, lr_rest, weight_decay, agg_loss, device)
+    variant = variant_tag(lam, tau, bptt, steps, lr_cond, lr_time, lr_rest, weight_decay, agg_loss, device, d_sub)
     out = OUT_DIR / f"stage2_{cell}{stage1_tag()}{variant}_judge.csv"
     table = gs2.judge(path_of=lambda seed, run_: csv_path(seed, run_, variant, cell), out_path=out, label=cell)
     table = pd.concat([table, pd.DataFrame(reference_rows(variant, cell))], ignore_index=True)
@@ -902,7 +912,8 @@ def main() -> None:
     ap.add_argument("--tau", type=float, default=TAU)
     ap.add_argument("--bptt", type=int, default=BPTT)
     ap.add_argument("--steps", type=int, default=STEPS)
-    ap.add_argument("--d-sub", type=int, default=D_SUB)
+    ap.add_argument("--d-sub", type=int, default=D_SUB,
+                    help=f"1 更新で使う群の数（既定 {D_SUB}）。教師の群の数以上で全群。既定以外は保存先に _dsub{{値}}")
     ap.add_argument("--n", type=int, default=N)
     ap.add_argument("--lr-cond", type=float, default=LR_COND)
     ap.add_argument("--lr-time", type=float, default=LR_TIME)
@@ -937,13 +948,13 @@ def main() -> None:
         smoke(args.cell, args.device)
     elif args.step_curve:
         variant = variant_tag(args.lam, args.tau, args.bptt, args.steps, args.lr_cond, args.lr_time, args.lr_rest,
-                              args.weight_decay, args.agg_loss, args.device)
+                              args.weight_decay, args.agg_loss, args.device, args.d_sub)
         step_curve(args.seed, run_name(False, args.fold), variant, args.steps, args.cell, device=args.device)
     elif args.judge:
         with pd.option_context("display.width", 200, "display.float_format", "{:.4g}".format):
             print(judge(args.lam, args.tau, args.bptt, args.steps, args.lr_cond, args.lr_time,
                         args.lr_rest, args.cell, args.weight_decay, args.agg_loss,
-                        args.device).to_string(index=False))
+                        args.device, args.d_sub).to_string(index=False))
     else:
         run(args.seed, args.fold, args.zero_shot, args.lam, args.tau, args.bptt, args.steps, args.d_sub, args.n,
             args.lr_cond, args.lr_time, args.lr_rest, args.eval_step, args.cell, args.weight_decay, args.agg_loss,
