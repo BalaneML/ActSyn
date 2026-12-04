@@ -240,7 +240,7 @@ def anneal(X: npt.NDArray[np.int8], sna: npt.NDArray[np.int64], f3_weight: npt.N
            rule_member: npt.NDArray[np.bool_], rule_main: npt.NDArray[np.int64],
            rule_cap: npt.NDArray[np.int64], rule_relevant: npt.NDArray[np.bool_], use_rules: bool,
            cooling_interval: int, t_init: float, t_conv: float, cooling_rate: float,
-           seed: int) -> tuple[npt.NDArray[np.int8], npt.NDArray[np.float64]]:
+           seed: int, n_scale: int) -> tuple[npt.NDArray[np.int8], npt.NDArray[np.float64]]:
     """1 群ぶんの SA を回し、最良解と温度ごとの履歴を返す
 
     Args:
@@ -253,12 +253,15 @@ def anneal(X: npt.NDArray[np.int8], sna: npt.NDArray[np.int64], f3_weight: npt.N
         cooling_interval: 冷却の間隔 K（同じ温度で行う反復の回数）
         t_init, t_conv, cooling_rate: 初期温度・収束温度・冷却率
         seed: numba の乱数の種
+        n_scale: 入れ替える人数 n の式の人数。論文どおりなら N（= n_people）。
+            平均 (T − T_c)/(T_0 − T_c) × n_scale・標準偏差 n_scale/2 で引き、[2, min(n_scale, N)] で切る
 
     Returns:
         best_X (N, 96) と、履歴 (温度を下げる回数, len(HIST_COLS))
     """
     np.random.seed(seed)
     n_people, n_slots = X.shape
+    n_max = min(n_scale, n_people)
 
     # ---- 人ごと・群ごとの量を初期化する ----
     n_rules = rule_main.shape[0]
@@ -310,13 +313,13 @@ def anneal(X: npt.NDArray[np.int8], sna: npt.NDArray[np.int64], f3_weight: npt.N
         for _ in range(cooling_interval):
             t = np.random.randint(0, n_slots)
 
-            # 手順 2：入れ替える人数 n（[2, N] で切った正規分布を棄却法で引く）
-            mu = (temp - t_conv) / (t_init - t_conv) * n_people
+            # 手順 2：入れ替える人数 n（[2, n_max] で切った正規分布を棄却法で引く）
+            mu = (temp - t_conv) / (t_init - t_conv) * n_scale
             while True:
-                v = mu + 0.5 * n_people * np.random.standard_normal()
-                if 2.0 <= v <= n_people:
+                v = mu + 0.5 * n_scale * np.random.standard_normal()
+                if 2.0 <= v <= n_max:
                     break
-            n = min(max(int(np.round(v)), 2), n_people)
+            n = min(max(int(np.round(v)), 2), n_max)
             n_sum += n
 
             # 手順 3：重み viol + 1 で n 人を重複なしに選ぶ。

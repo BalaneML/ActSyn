@@ -5,8 +5,9 @@ sa_run.py
 
     .venv/bin/python src/models/SA_Aggregate/sa_run.py --variant rules --K 1000 --groups 0 5
     .venv/bin/python src/models/SA_Aggregate/sa_run.py --variant norules --K 1000 --workers 4
+    .venv/bin/python src/models/SA_Aggregate/sa_run.py --variant rules --K 1000 --groups 5 0 --n-scale 100
 
-保存先（stem = sa_{variant}_K{K}_N{N}_seed{seed}）:
+保存先（stem = sa_{variant}_K{K}_N{N}[_n{n_scale}]_seed{seed}。_n は --n-scale が N と違うときだけ付く）:
     outputs/generated/sa_aggregate/{stem}/group{d:02d}.npz   best_X (N, 96) int8・hist・秒数
     outputs/generated/sa_aggregate/{stem}/history_group{d:02d}.csv
     outputs/generated/sa_aggregate/{stem}_pool.npz           28 群がそろったときだけ。
@@ -49,9 +50,10 @@ T_CONV = 1e-4
 COOLING_RATE = 0.999
 
 
-def stem_of(variant: str, cooling_interval: int, n_people: int, seed: int) -> str:
-    """保存名の stem"""
-    return f"sa_{variant}_K{cooling_interval}_N{n_people}_seed{seed}"
+def stem_of(variant: str, cooling_interval: int, n_people: int, seed: int, n_scale: int | None = None) -> str:
+    """保存名の stem。n の式の人数 n_scale が N と違うときだけ _n{n_scale} を付ける"""
+    tag = "" if n_scale is None or n_scale == n_people else f"_n{n_scale}"
+    return f"sa_{variant}_K{cooling_interval}_N{n_people}{tag}_seed{seed}"
 
 
 def initial_solution(counts: npt.NDArray[np.int64], rng: np.random.Generator) -> npt.NDArray[np.int8]:
@@ -78,8 +80,11 @@ def group_seed(seed: int, d: int) -> int:
 
 
 def solve_group(d: int, variant: str, cooling_interval: int, n_people: int, seed: int,
-                out_dir: Path) -> tuple[int, float, tuple[int, int, int]]:
+                out_dir: Path, n_scale: int) -> tuple[int, float, tuple[int, int, int]]:
     """群 d を解いて保存する
+
+    Args:
+        n_scale: 入れ替える人数 n の式の人数（論文どおりなら n_people。sa_core.anneal を参照）
 
     Returns:
         (d, 秒数, 最良解の (f1, f2, f3))
@@ -94,7 +99,7 @@ def solve_group(d: int, variant: str, cooling_interval: int, n_people: int, seed
     t0 = time.perf_counter()
     best_X, hist = core.anneal(X0.copy(), sna, core.F3_WEIGHT, core.RULE_MEMBER, core.RULE_MAIN,
                                core.RULE_CAP, core.RULE_RELEVANT, use_rules, cooling_interval,
-                               T_INIT, T_CONV, COOLING_RATE, group_seed(seed, d))
+                               T_INIT, T_CONV, COOLING_RATE, group_seed(seed, d), n_scale)
     sec = time.perf_counter() - t0
 
     # 時刻別行動者率が初期解から変わっていないことを確かめる（近傍が構成上保つはずの量）
@@ -130,10 +135,13 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--groups", type=int, nargs="*", default=None, help="解く群（既定は 28 群すべて）")
     ap.add_argument("--workers", type=int, default=1, help="並列に解く群の数（プロセス）")
+    ap.add_argument("--n-scale", type=int, default=None,
+                    help="入れ替える人数 n の式の人数（既定は N で論文どおり。100 なら論文の 100 人と同じ動かし方）")
     ap.add_argument("--skip-done", action="store_true", help="保存済みの群を飛ばす")
     args = ap.parse_args()
 
-    stem = stem_of(args.variant, args.K, args.N, args.seed)
+    n_scale = args.N if args.n_scale is None else args.n_scale
+    stem = stem_of(args.variant, args.K, args.N, args.seed, n_scale)
     out_dir = OUT_ROOT / stem
     out_dir.mkdir(parents=True, exist_ok=True)
     groups = list(range(tg.D_GROUPS)) if args.groups is None else args.groups
@@ -150,10 +158,11 @@ def main() -> None:
 
     if args.workers <= 1:
         for d in todo:
-            report(solve_group(d, args.variant, args.K, args.N, args.seed, out_dir))
+            report(solve_group(d, args.variant, args.K, args.N, args.seed, out_dir, n_scale))
     else:
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
-            futs = [ex.submit(solve_group, d, args.variant, args.K, args.N, args.seed, out_dir) for d in todo]
+            futs = [ex.submit(solve_group, d, args.variant, args.K, args.N, args.seed, out_dir, n_scale)
+                    for d in todo]
             for fu in futs:
                 report(fu.result())
     path = assemble_pool(out_dir, args.N)

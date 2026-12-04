@@ -7,6 +7,7 @@ SA（比較 a）の単体テスト
     c. 近傍は時刻別行動者率を保つ: SA の後も、スロットごとの活動の人数が初期解と同じ
     d. 差分の更新が正しい: 履歴の最良の (f1, f2, f3) が、最良解から最初から計算し直した値と一致する
     e. 再現性: 同じ種なら同じ解、違う種なら違う解
+    g. n の式の人数: --n-scale を N より小さくすると、1 回に動かす人数が n_scale 以下になる
     f. 入力: 20 分類を 12 分類にまとめると既存の A* と一致する（和を 1 に揃えた分だけずれる）
 
     .venv/bin/python src/models/SA_Aggregate/test_sa.py
@@ -106,8 +107,8 @@ def test_round_slot_counts() -> None:
     print("b. 人数の丸め: OK")
 
 
-def _solve(variant: str, seed: int, d: int = 5, n: int = 60, k: int = 3) -> tuple[np.ndarray, np.ndarray,
-                                                                               np.ndarray, np.ndarray]:
+def _solve(variant: str, seed: int, d: int = 5, n: int = 60, k: int = 3,
+           n_scale: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     rates = tg.load_rates20()
     part = tg.load_participation20()
     counts = tg.round_slot_counts(rates[d], n)
@@ -115,7 +116,7 @@ def _solve(variant: str, seed: int, d: int = 5, n: int = 60, k: int = 3) -> tupl
     sna = np.round(part[d] * n).astype(np.int64)
     best, hist = core.anneal(X0.copy(), sna, core.F3_WEIGHT, core.RULE_MEMBER, core.RULE_MAIN, core.RULE_CAP,
                              core.RULE_RELEVANT, variant == "rules", k, run.T_INIT, run.T_CONV,
-                             run.COOLING_RATE, seed)
+                             run.COOLING_RATE, seed, n if n_scale is None else n_scale)
     return X0, best, hist, sna
 
 
@@ -139,6 +140,11 @@ def test_anneal() -> None:
         assert np.array_equal(best, best2)
         assert not np.array_equal(best, best3)
         print(f"c〜e. anneal（{variant}）: OK  初期 {f0} → 最良 {f}")
+    # g. n の式の人数 n_scale を N より小さくすると、動かす人数の平均が n_scale を超えない
+    _, _, hist, _ = _solve("rules", seed=1, n_scale=10)
+    mean_n = hist[:, core.HIST_COLS.index("mean_n")]
+    assert (mean_n <= 10).all() and (mean_n >= 2).all()
+    print(f"g. n_scale=10: OK  平均の n {mean_n.min():.1f}〜{mean_n.max():.1f}")
 
 
 def test_inputs_match_a_star() -> None:
