@@ -61,7 +61,7 @@ flowchart TD
 
     フラグ:
         --model M        モデル（MODEL_ADAPTERS のキー: lstm / gru_minimal / vae_minimal / ddpm_minimal /
-                         gan_minimal_final / gan_minimal_valbest）
+                         gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / crnngan）
         --seed S         種（Pre-trained の ckpt と Stage 2 の乱数）
         --zero-shot      学習せず Pre-trained を採点する（E0）
         --lam V          リハーサルの重み λ（既定 0.01、暫定）
@@ -151,6 +151,11 @@ MODEL_ADAPTERS: dict[str, Path] = {
     # GAN は Stage 1 の 2 つの ckpt（最終 epoch・val 最良）を別の名前で登録する
     "gan_minimal_final": REPO_ROOT / "src" / "models" / "GAN_Minimal" / "stage2_adapter.py",
     "gan_minimal_valbest": REPO_ROOT / "src" / "models" / "GAN_Minimal" / "stage2_adapter.py",
+    # P01 RCGAN（再帰型の条件付き WGAN-GP、2026-12-05）。GAN と同じく 2 つの ckpt を別の名前で登録する
+    "rcgan_final": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
+    "rcgan_valbest": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
+    # P02 C-RNN-GAN（LSTM の Pre-trained から敵対的学習、2026-12-06）。リハーサルは最尤で識別器は使わない
+    "crnngan": REPO_ROOT / "src" / "models" / "CRNNGAN" / "stage2_adapter.py",
 }
 
 # 採点（GRU・LSTM の Stage 2 と同じ）
