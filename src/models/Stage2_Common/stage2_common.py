@@ -67,6 +67,7 @@ flowchart TD
     フラグ:
         --model M        モデル（MODEL_ADAPTERS のキー: lstm / gru_minimal / vae_minimal / ddpm_minimal /
                          gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup /
+                         rcgan_{bce,wgan}_ch{128,64} /
                          attn_lstm / attn_gru / attn_{lstm,gru}_dot / attn_{lstm,gru}_multihead /
                          advft_lstm_none / advft_gan_none / advft_gan_adv / advft_gan_fm / advft_pf_none / advft_pf_pf）
         --seed S         種（Pre-trained の ckpt と Stage 2 の乱数）
@@ -164,6 +165,8 @@ MODEL_ADAPTERS: dict[str, Path] = {
     "rcgan_final": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
     "rcgan_valbest": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
     "rcgan_ch64": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",   # critic の幅 64（2026-12-06）
+    **{f"rcgan_{loss}_ch{w}": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py"   # P04 の損失の比較
+       for loss in ("bce", "wgan") for w in (128, 64)},
     # P02 C-RNN-GAN（LSTM の Pre-trained から敵対的学習、2026-12-06）。リハーサルは最尤で識別器は使わない
     "crnngan": REPO_ROOT / "src" / "models" / "CRNNGAN" / "stage2_adapter.py",
     # P03 TimeGAN（2026-12-06）。timegan = 比較 D（教師ありの項なし）、timegan_sup = 比較 E（あり）

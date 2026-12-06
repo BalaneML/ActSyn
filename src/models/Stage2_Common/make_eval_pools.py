@@ -106,6 +106,8 @@ CPU_MODELS: tuple[str, ...] = ("lstm", "vae_minimal", "gan_minimal_final", "gru_
 _P07_GAMMAS: tuple[float, ...] = (0.001, 0.01, 0.1, 1.0)
 CANDIDATE_ARMS: dict[str, Arm] = {
     "rcgan_ch64": Arm(sc.Stage2Settings(), "cpu"),                          # P01 RCGAN（critic の幅 64）
+    **{f"rcgan_{loss}_ch{w}": Arm(sc.Stage2Settings(), "cpu")               # P04 損失の比較（WGAN-GP は P01）
+       for loss in ("bce", "wgan") for w in (128, 64)},
     "advft_gan_none": Arm(sc.Stage2Settings(), "cpu"),                      # P02 C-RNN-GAN ＋ 今の Stage 2（= P07 の B）
     "timegan": Arm(sc.Stage2Settings(), "cpu"),                             # P03 TimeGAN（比較 D、教師ありの項なし）
     "timegan_sup": Arm(sc.Stage2Settings(), "cpu", stages=("fine",)),       # P03 比較 E（Pre-trained は timegan と同じ）

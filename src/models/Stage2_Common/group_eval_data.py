@@ -80,7 +80,9 @@ METHODS: list[Method] = [
 # 候補モデル P01〜P07 の比較（eval_candidates.ipynb）。LSTM・GRU・SA を同じ表に並べる。Arm のキー → 図と表の名前
 CANDIDATE_LABELS: dict[str, str] = {
     "lstm": "LSTM", "gru_minimal": "GRU",
-    "rcgan_ch64": "P01 RCGAN", "advft_gan_none": "P02 C-RNN-GAN（= P07 B）",
+    "rcgan_ch64": "P01 RCGAN",
+    **{f"rcgan_{loss}_ch{w}": f"P04 {loss.upper()} ch{w}" for loss in ("bce", "wgan") for w in (128, 64)},
+    "advft_gan_none": "P02 C-RNN-GAN（= P07 B）",
     "timegan": "P03 TimeGAN", "timegan_sup": "P03 TimeGAN（教師あり）",
     "attn_lstm": "P06 Attn-LSTM additive", "attn_gru": "P06 Attn-GRU additive",
     "attn_lstm_dot": "P06 Attn-LSTM dot", "attn_gru_dot": "P06 Attn-GRU dot",

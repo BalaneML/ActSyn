@@ -23,7 +23,7 @@ cd "${PBS_O_WORKDIR}"
 source jobs/_common.sh
 
 THREADS="${THREADS:-1}"
-ARMS="${ARMS:-advft_gan_none timegan timegan_sup attn_lstm attn_gru attn_lstm_dot attn_gru_dot attn_lstm_multihead attn_gru_multihead advft_lstm_none advft_gan_adv_gam0.001 advft_gan_adv_gam0.01 advft_gan_adv_gam0.1 advft_gan_adv_gam1 advft_gan_fm_gam0.001 advft_gan_fm_gam0.01 advft_gan_fm_gam0.1 advft_gan_fm_gam1 advft_pf_none advft_pf_pf_gam0.001 advft_pf_pf_gam0.01 advft_pf_pf_gam0.1 advft_pf_pf_gam1}"
+ARMS="${ARMS:-rcgan_bce_ch128 rcgan_bce_ch64 rcgan_wgan_ch128 rcgan_wgan_ch64 advft_gan_none timegan timegan_sup attn_lstm attn_gru attn_lstm_dot attn_gru_dot attn_lstm_multihead attn_gru_multihead advft_lstm_none advft_gan_adv_gam0.001 advft_gan_adv_gam0.01 advft_gan_adv_gam0.1 advft_gan_adv_gam1 advft_gan_fm_gam0.001 advft_gan_fm_gam0.01 advft_gan_fm_gam0.1 advft_gan_fm_gam1 advft_pf_none advft_pf_pf_gam0.001 advft_pf_pf_gam0.01 advft_pf_pf_gam0.1 advft_pf_pf_gam1}"
 LOGDIR="${REPO}/outputs/logs"
 mkdir -p "${LOGDIR}"
 echo "threads=${THREADS} arms=${ARMS} host=$(hostname) commit=$(git rev-parse --short HEAD)"

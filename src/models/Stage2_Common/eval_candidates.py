@@ -66,7 +66,7 @@ PRE_OF: dict[str, str] = {
 
 # 系統の色。行の名前で手法を見分けるので、色は系統をまとめる補助（dataviz の参照パレットの 1〜3 は
 # validate_palette.js --pairs all で合格、2026-12-06）。基準（LSTM・GRU・SA）は文字の色
-FAMILY_COLORS: dict[str, str] = {"基準": "#191919", "GAN 系（P01〜P03）": "#f47230", "P06 Attention": "#00b894",
+FAMILY_COLORS: dict[str, str] = {"基準": "#191919", "GAN 系（P01〜P04）": "#f47230", "P06 Attention": "#00b894",
                                  "P07 敵対的損失": "#257de0"}
 INK = eop.INK
 ATUS_COLOR = eop.ATUS_COLOR
@@ -87,7 +87,7 @@ def family_of(arm: str) -> str:
         return "P06 Attention"
     if arm.startswith("advft_") and arm != "advft_gan_none":
         return "P07 敵対的損失"
-    return "GAN 系（P01〜P03）"
+    return "GAN 系（P01〜P04）"
 
 
 def rows() -> list[tuple[str, str, str, str]]:

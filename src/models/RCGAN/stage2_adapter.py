@@ -55,19 +55,25 @@ IntArr = npt.NDArray[np.int64]
 Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 NAME_HEAD = "rcgan"
 # 登録名 → (Stage 1 の構成, ckpt の種類)。rcgan_ch64 は critic の幅 64 の最終 epoch（2026-12-06 ユーザー決定。
-# 既定の幅 128 は切替 52.8 回に崩れ、幅 64 は 15.1 回に収まった）
+# 既定の幅 128 は切替 52.8 回に崩れ、幅 64 は 15.1 回に収まった）。
+# P04 の損失の比較（bce・wgan）は critic の幅 128・64 の 4 本とも最終 epoch から Stage 2 を回す（2026-12-06 ユーザー決定）
+P04_LOSSES: tuple[str, ...] = ("bce", "wgan")
+P04_WIDTHS: tuple[int, ...] = (128, 64)
 CONFIGS: dict[str, tuple[Any, str]] = {
     **{f"{NAME_HEAD}_{v}": (rc.RCGANConfig(), v) for v in rc.gg.VARIANTS},
     f"{NAME_HEAD}_ch64": (rc.RCGANConfig(critic_hidden=64), "final"),
+    **{f"{NAME_HEAD}_{loss}_ch{w}": (rc.RCGANConfig(critic_hidden=w, loss=loss), "final")
+       for loss in P04_LOSSES for w in P04_WIDTHS},
 }
-NAMES: tuple[str, ...] = tuple(CONFIGS)      # rcgan_final / rcgan_valbest / rcgan_ch64
+# rcgan_final / rcgan_valbest / rcgan_ch64 / rcgan_{bce,wgan}_ch{128,64}
+NAMES: tuple[str, ...] = tuple(CONFIGS)
 
 
 class RCGANAdapter(s2c.Stage2Adapter):
     """RCGAN の Stage2Adapter
 
     Attributes:
-        name: rcgan_final / rcgan_valbest
+        name: NAMES のどれか（rcgan_final / rcgan_valbest / rcgan_ch64 / rcgan_{bce,wgan}_ch{128,64}）
         model: 生成器 rc.RCGANGenerator
         critic: rc.RCGANCritic
         opt_d: critic の Adam（Stage 1 の状態から続ける）
@@ -144,7 +150,7 @@ class RCGANAdapter(s2c.Stage2Adapter):
 
 
 def build(name: str, seed: int, device: str) -> RCGANAdapter:
-    """Pre-trained を載せた adapter を作る（構成は既定の RCGANConfig()）
+    """Pre-trained を載せた adapter を作る（構成は CONFIGS[name]。損失の種類は ckpt の構成から復元される）
 
     Raises:
         ValueError: name が NAMES に無いとき
