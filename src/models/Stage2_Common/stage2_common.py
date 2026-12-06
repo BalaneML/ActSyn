@@ -5,9 +5,12 @@ stage2_common.py
 
 Stage 1（各モデルの通常の学習、ATUS）で作った Pre-trained を、次の損失で微調整する:
 
-    L = L_agg + λ · L_reh
+    L = L_agg + λ · L_reh [+ γ · L_adv]
     L_agg = mean ω (Â − A*)²            生成した 1 日の硬い one-hot y を群ごとに平均した Â と、日本の教師 A* の素の MSE（ω = 1）
     L_reh = Stage 1 と同じ損失            ATUS の学習分割のミニバッチ（重みなし）
+    L_adv = 敵対的損失（任意）            ATUS の実データだけを real とする識別器の損失（P07、2026-12-06）。γ = 0（既定）なら
+                                        足さず、計算・保存名・config は γ を入れる前と同じ。γ > 0 は adapter.uses_adversarial
+                                        が True のモデルだけ。3 つの損失の勾配を別々に求め、ノルムと組ごとの cos を記録する
 
 モデルごとに違う部分は Stage2Adapter（モデルごとに 1 つ実装する）に閉じ込め、学習のループは全モデルで同じにする。
 
@@ -46,7 +49,9 @@ flowchart TD
     GR --> LG["sl.agg_mse_from_rates(a_hat, a_star, omega)<br/>l_agg"]
     LG -- "l_agg.backward()" --> GRAD["θ.grad = g_agg"]
     STR["stream.next_batch()<br/>(b_cond, b_sched, b_weight)"] --> RH["adapter.rehearsal_loss(b_cond, b_sched, b_weight)<br/>l_reh"]
-    RH -- "ft.add_rehearsal_grad(params, settings.lam * l_reh)" --> GRAD
+    RH -- "ft.add_rehearsal_grad(params, settings.lam * l_reh)<br/>（γ > 0 なら add_loss_grads）" --> GRAD
+    STR --> AV["adapter.adversarial_loss(b_cond, b_sched)<br/>l_adv（γ > 0 のときだけ）"]
+    AV -- "add_loss_grads(params, settings.lam * l_reh, settings.gamma * l_adv)" --> GRAD
     GRAD --> OPT["clip_grad_norm_(params, settings.grad_clip) → optimizer.step()<br/>AdamW・学習率 1 つ"]
     OPT --> AD
     AD -- "settings.save_every ごと" --> SAVE["save_checkpoint(...)<br/>stage2_step{S}.pt・history.csv"]
@@ -62,10 +67,13 @@ flowchart TD
     フラグ:
         --model M        モデル（MODEL_ADAPTERS のキー: lstm / gru_minimal / vae_minimal / ddpm_minimal /
                          gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup /
-                         attn_lstm / attn_gru / attn_{lstm,gru}_dot / attn_{lstm,gru}_multihead）
+                         attn_lstm / attn_gru / attn_{lstm,gru}_dot / attn_{lstm,gru}_multihead /
+                         advft_lstm_none / advft_gan_none / advft_gan_adv / advft_gan_fm / advft_pf_none / advft_pf_pf）
         --seed S         種（Pre-trained の ckpt と Stage 2 の乱数）
         --zero-shot      学習せず Pre-trained を採点する（E0）
         --lam V          リハーサルの重み λ（既定 0.01、暫定）
+        --gamma V        敵対的損失の重み γ（既定 0 = 足さない）。0 より大きければ保存名に _gam{値} が付く。
+                         adapter.uses_adversarial が True のモデル（P07 の advft_gan_adv など）だけで使える
         --steps N        更新回数（既定 1,000）
         --lr V           学習率（既定 1e-3）。既定と違えば保存名に _lr{値} が付く。
                          ★約束事では全モデル 1e-3。DDPM（幅 32）だけ 1e-4 にした（2026-11-01、ユーザー決定）。
@@ -81,7 +89,7 @@ flowchart TD
     outputs/checkpoints/{stem}/history.csv           1 更新ごとの記録（ckpt を保存するたびに書き直す）
     data/processed/aggregates/{stem}.csv             採点（GRU・LSTM の Stage 2 と同じ縦持ち）
     outputs/generated/{stem}_rates.npz               評価のプールの時刻別行動者率 (28, 12, 96)
-        {変種} = _lam{λ}[_steps{N}][_dsub{K}][_n{N}][_tau{τ}][_lr{値}][_wd{値}][_clip{値}][_val{K}]_{device}
+        {変種} = _lam{λ}[_steps{N}][_dsub{K}][_n{N}][_tau{τ}][_lr{値}][_wd{値}][_clip{値}][_val{K}][_gam{γ}]_{device}
         （λ と計算場所は常に、それ以外は既定と違うときだけ書く）
 """
 import argparse
@@ -165,6 +173,11 @@ MODEL_ADAPTERS: dict[str, Path] = {
     **{name: REPO_ROOT / "src" / "models" / "AttentionRNN" / "stage2_adapter.py"
        for name in ("attn_lstm", "attn_gru", "attn_lstm_dot", "attn_gru_dot",
                     "attn_lstm_multihead", "attn_gru_multihead")},
+    # P07 敵対的損失つきの Stage 2（2026-12-06）。advft_{始め方}_{敵対的損失}。始め方 lstm = LSTM の Pre-trained を写した
+    # 生成器、gan = P02 の敵対的学習の後、pf = Professor Forcing の学習の後。敵対的損失 none / adv / fm / pf
+    **{name: REPO_ROOT / "src" / "models" / "AdversarialFT" / "stage2_adapter.py"
+       for name in ("advft_lstm_none", "advft_gan_none", "advft_gan_adv", "advft_gan_fm",
+                    "advft_pf_none", "advft_pf_pf")},
 }
 
 # 採点（GRU・LSTM の Stage 2 と同じ）
@@ -198,6 +211,8 @@ class Stage2Settings:
         val_every: ATUS の val の損失を測る間隔（0 は測らない）。★結果に効く（RehearsalStream の Note）
         save_every: ckpt を保存する間隔（結果には効かない）
         log_every: 標準出力に 1 行書く間隔（結果には効かない）
+        gamma: 敵対的損失の重み γ。0 なら足さない（既定）。★0 のときは config にも保存名にも入れない
+            （γ を入れる前の ckpt から再開でき、保存名も変わらない）
     """
     steps: int = 1000
     d_sub: int = 7
@@ -210,6 +225,7 @@ class Stage2Settings:
     val_every: int = 10
     save_every: int = 25
     log_every: int = 10
+    gamma: float = 0.0
 
     def variant_tag(self, device: str) -> str:
         """保存名の変種の印（例: _lam0.01_cpu、_lam0.003_steps300_cpu）
@@ -232,7 +248,7 @@ class Stage2Settings:
         default = Stage2Settings()
         tag = f"_lam{self.lam:g}"
         for field, label in (("steps", "steps"), ("d_sub", "dsub"), ("n", "n"), ("tau", "tau"), ("lr", "lr"),
-                             ("weight_decay", "wd"), ("grad_clip", "clip"), ("val_every", "val")):
+                             ("weight_decay", "wd"), ("grad_clip", "clip"), ("val_every", "val"), ("gamma", "gam")):
             value = getattr(self, field)
             if value != getattr(default, field):
                 tag += f"_{label}{value:g}"
@@ -251,6 +267,7 @@ class Stage2Adapter(ABC):
     """
     name: str
     model: nn.Module
+    uses_adversarial: bool = False       # True なら adversarial_loss を持ち、γ > 0 でだけ回せる（P07）
 
     @abstractmethod
     def stage1_tag(self) -> str:
@@ -318,6 +335,26 @@ class Stage2Adapter(ABC):
         """
         del next_batch
         return {}
+
+    def adversarial_loss(self, cond_idx: torch.Tensor, sched: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+        """敵対的損失 L_adv（γ を掛ける前）を、リハーサルと同じ ATUS のミニバッチで計算する（P07）
+
+        Note:
+            1. real は ATUS の実データだけ。日本の個票は使わない（P07 §3）
+            2. uses_adversarial が True の adapter だけが実装する。既定は呼ばれたら止める
+
+        Args:
+            cond_idx: 条件インデックス, dtype=int64, (B, 3)。生成物の条件にも使う
+            sched: 実データの活動, dtype=int64, (B, 96)
+
+        Returns:
+            (backward できるスカラー, 記録に足す値)
+
+        Raises:
+            NotImplementedError: 敵対的損失を持たない adapter で呼んだとき
+        """
+        del cond_idx, sched
+        raise NotImplementedError(f"{self.name} は敵対的損失を持たない（uses_adversarial = False）")
 
     def extra_state_dict(self) -> dict[str, Any]:
         """再開に要る、model と optimizer 以外の状態（critic・その optimizer・乱数など）。既定は空"""
@@ -563,6 +600,72 @@ def grad_norm(params: list[nn.Parameter]) -> float:
     return math.sqrt(sq)
 
 
+def add_loss_grads(params: list[nn.Parameter], rehearsal_loss: torch.Tensor,
+                   adversarial_loss: torch.Tensor) -> dict[str, float]:
+    """集計側の勾配 g_agg が θ.grad に載った状態で、λ·g_pre と γ·g_adv を別々に求めて足し、3 つの大きさと向きを測る
+
+    Note:
+        1. 3 つの勾配を別々に退避してから θ.grad = (g_agg + λ·g_pre) + γ·g_adv にする。ノルムと内積は CPU の float64
+        2. 記録の gnorm_pre・gnorm_adv は係数を掛けた後の勾配（更新に入る大きさ）。掛ける前は λ・γ で割れば出る
+        3. tug_cos・tug_ratio は ft.add_rehearsal_grad と同じ定義（cos(g_agg, λ·g_pre)、‖λ·g_pre‖ / ‖g_agg‖）
+
+    Args:
+        params: optimizer の全パラメータ（param_groups の順）
+        rehearsal_loss: λ·L_reh。backward できるスカラー
+        adversarial_loss: γ·L_adv。backward できるスカラー
+
+    Returns:
+        gnorm_agg・gnorm_pre・gnorm_adv（L2 ノルム）、cos_agg_pre・cos_agg_adv・cos_pre_adv（どちらかが 0 なら 0）、
+        tug_cos、tug_ratio、adv_ratio（‖γ·g_adv‖ / ‖g_agg‖、g_agg が 0 なら inf）
+    """
+    def take() -> list[torch.Tensor | None]:
+        grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
+        for p in params:
+            p.grad = None
+        return grads
+
+    g_agg = take()
+    rehearsal_loss.backward()
+    g_pre = take()
+    adversarial_loss.backward()
+    g_adv = take()
+    for p, parts in zip(params, zip(g_agg, g_pre, g_adv)):
+        present = [g for g in parts if g is not None]
+        if present:
+            total = present[0]
+            for g in present[1:]:
+                total = total + g
+            p.grad = total
+
+    def f64(grads: list[torch.Tensor | None]) -> list[torch.Tensor | None]:
+        return [None if g is None else g.detach().cpu().double().flatten() for g in grads]
+
+    vecs = {"agg": f64(g_agg), "pre": f64(g_pre), "adv": f64(g_adv)}
+
+    def dot(a: str, b: str) -> float:
+        return sum(float((x * y).sum()) for x, y in zip(vecs[a], vecs[b]) if x is not None and y is not None)
+
+    norm = {k: math.sqrt(dot(k, k)) for k in vecs}
+
+    def cos(a: str, b: str) -> float:
+        return dot(a, b) / (norm[a] * norm[b]) if norm[a] > 0 and norm[b] > 0 else 0.0
+
+    def ratio(k: str) -> float:
+        return norm[k] / norm["agg"] if norm["agg"] > 0 else math.inf
+
+    return {"gnorm_agg": norm["agg"], "gnorm_pre": norm["pre"], "gnorm_adv": norm["adv"],
+            "cos_agg_pre": cos("agg", "pre"), "cos_agg_adv": cos("agg", "adv"), "cos_pre_adv": cos("pre", "adv"),
+            "tug_cos": cos("agg", "pre"), "tug_ratio": ratio("pre"), "adv_ratio": ratio("adv")}
+
+
+def settings_config(settings: Stage2Settings) -> dict[str, Any]:
+    """ckpt の config に書く Stage 2 の設定。γ = 0 なら gamma を入れない（γ を入れる前の ckpt と同じ config）"""
+    d = dataclasses.asdict(settings)
+    if settings.gamma == 0:
+        del d["gamma"]
+    return d
+
+
 def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed: int,
                  settings: Stage2Settings = Stage2Settings(), out_dir: Path | None = None,
                  resume: bool = False) -> list[dict[str, float]]:
@@ -573,6 +676,8 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
         2. 教師から外した群（teacher_mask = False）は L_agg に入らない。リハーサルは全群を使う
         3. 勾配のクリップは L_agg と λ·L_reh を足した後に 1 回だけ掛ける。記録の clip_norm はクリップ前のノルム
         4. 1 更新の中の順序（乱数の消費の順序）は LSTM_Aggregate/stage2_agg.py の train_stage2 と同じ
+        5. γ > 0 なら、リハーサルの後で同じミニバッチの L_adv を計算し、add_loss_grads で 3 つの勾配を足す。
+           γ = 0 なら L_adv を計算せず、これまでと同じ計算をする
 
     Args:
         adapter: Pre-trained を載せた adapter（学習するデバイスに載せたもの）
@@ -587,7 +692,7 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
         1 更新ごとの記録 list[dict]（再開したときは最初の step からの分を含む）
 
     Raises:
-        ValueError: 教師群が無いとき、out_dir なしで resume を指定したとき
+        ValueError: 教師群が無いとき、out_dir なしで resume を指定したとき、γ と adapter.uses_adversarial が合わないとき
         FileExistsError: resume なしで out_dir に ckpt が既にあるとき
     """
     teacher_groups = np.flatnonzero(teacher_mask)
@@ -595,6 +700,12 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
         raise ValueError("教師群が空")
     if resume and out_dir is None:
         raise ValueError("resume には out_dir が要る")
+    if settings.gamma < 0:
+        raise ValueError(f"gamma は 0 以上: {settings.gamma}")
+    if settings.gamma > 0 and not adapter.uses_adversarial:
+        raise ValueError(f"{adapter.name} は敵対的損失を持たないので gamma > 0 は使えない")
+    if settings.gamma == 0 and adapter.uses_adversarial:
+        raise ValueError(f"{adapter.name} は敵対的損失を使う。gamma > 0 を指定する（γ = 0 は *_none の登録名で回す）")
     latest = ck.latest_ckpt(out_dir) if out_dir is not None else None
     if latest is not None and not resume:
         raise FileExistsError(f"{latest} が既にある。続けるなら resume、やり直すなら {out_dir} を消してから")
@@ -614,7 +725,7 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
     stream = RehearsalStream(gm.make_loader(train_part, shuffle=True))
     val_loader = gm.make_loader(val_part, shuffle=False)
 
-    config: dict[str, Any] = {"model": adapter.name, "seed": seed, **dataclasses.asdict(settings),
+    config: dict[str, Any] = {"model": adapter.name, "seed": seed, **settings_config(settings),
                               **adapter.config(), "device": str(dev),
                               "holdout": np.flatnonzero(~teacher_mask).tolist()}
     start, history = 0, []
@@ -645,7 +756,16 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
         # ---- リハーサル側: Stage 1 と同じ損失 ----
         b_cond, b_sched, b_weight = stream.next_batch()
         l_reh = adapter.rehearsal_loss(b_cond.to(dev), b_sched.to(dev), b_weight.to(dev))
-        tug = ft.add_rehearsal_grad(params, settings.lam * l_reh)
+        adv_log: dict[str, float] = {}
+        if settings.gamma > 0:
+            # ---- 敵対的損失（P07）: 同じ ATUS のミニバッチの条件で生成し、ATUS の実データだけを real とする ----
+            l_adv, adv_extra = adapter.adversarial_loss(b_cond.to(dev), b_sched.to(dev))
+            tug = add_loss_grads(params, settings.lam * l_reh, settings.gamma * l_adv)
+            adv_log = {"L_adv": float(l_adv.detach()), "gamma": settings.gamma,
+                       "L_G": float(l_agg.detach() + settings.lam * l_reh.detach() + settings.gamma * l_adv.detach()),
+                       **adv_extra}
+        else:
+            tug = ft.add_rehearsal_grad(params, settings.lam * l_reh)
         total_gnorm = grad_norm(params)
         clip_norm = float(nn.utils.clip_grad_norm_(params, settings.grad_clip))
         optimizer.step()
@@ -654,13 +774,16 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
             log: dict[str, float] = {"step": step, "L_agg": float(l_agg.detach()), "L_reh": float(l_reh.detach()),
                                      "lam": settings.lam, "rate_mae": float((a_hat - a_star).abs().mean()),
                                      "rate_mse": float(((a_hat - a_star) ** 2).mean()), "clip_norm": clip_norm,
-                                     "agg_gnorm": agg_gnorm, "total_gnorm": total_gnorm, **tug, **aux,
+                                     "agg_gnorm": agg_gnorm, "total_gnorm": total_gnorm, **tug, **aux, **adv_log,
                                      "sec": time.perf_counter() - t0}
         if settings.val_every > 0 and (step % settings.val_every == 0 or step == 1):
             log["L_reh_val"] = adapter.val_loss(val_loader)
         history.append(log)
         if step % settings.log_every == 0 or step == 1:
             val_txt = f"  val={log['L_reh_val']:.5f}" if "L_reh_val" in log else ""
+            if "L_adv" in log:
+                val_txt += (f"  L_adv={log['L_adv']:.4f}  cos_agg_adv={log['cos_agg_adv']:+.3f}  "
+                            f"adv_ratio={log['adv_ratio']:.2f}")
             print(f"  step {step:4d}/{settings.steps}  L_agg={log['L_agg']:+.6f}  rate_mse={log['rate_mse']:.6f}  "
                   f"L_reh={log['L_reh']:.5f}{val_txt}  |g_agg|={agg_gnorm:.1e}  tug_cos={log['tug_cos']:+.3f}  "
                   f"tug_ratio={log['tug_ratio']:.2f}  clip={clip_norm:.2f}  {log['sec']:.1f}s", flush=True)
@@ -776,6 +899,8 @@ def run(name: str, seed: int, zero_shot: bool, device: str, settings: Stage2Sett
     base: dict[str, Any] = {"model": f"{adapter.name}{adapter.stage1_tag()}", "seed": seed, "run": run_,
                             "lam": float("nan") if zero_shot else settings.lam, "tau": settings.tau, "step": step,
                             "n_per_group": EVAL_N, "pool_seed": EVAL_SEED, "device": device}
+    if settings.gamma > 0 and not zero_shot:
+        base["gamma"] = settings.gamma
     rows, rates = evaluate(adapter, tgt, {"all": every}, base)
     out = csv_path(adapter, variant, seed, run_)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -788,12 +913,14 @@ def run(name: str, seed: int, zero_shot: bool, device: str, settings: Stage2Sett
 
 
 def smoke(name: str, device: str) -> None:
-    """2 更新・2 群・群あたり 4 本で、学習と軸 1 の採点が通ることだけを確かめる（何も保存しない）"""
+    """2 更新・2 群・群あたり 4 本で、学習と軸 1 の採点が通ることだけを確かめる（何も保存しない。敵対的損失を持つ
+    モデルは γ = 0.01）"""
     tgt = st.load_stula_targets()
     adapter = load_adapter(name, SEED, device)
     before = {k: v.detach().clone() for k, v in adapter.model.state_dict().items()}
     history = train_stage2(adapter, tgt, np.ones(sm.D_GROUPS, dtype=bool), SEED,
-                           Stage2Settings(steps=2, d_sub=2, n=4, val_every=1))
+                           Stage2Settings(steps=2, d_sub=2, n=4, val_every=1,
+                                          gamma=0.01 if adapter.uses_adversarial else 0.0))
     moved = [k for k, v in adapter.model.state_dict().items() if not torch.equal(v, before[k])]
     rows, rates = evaluate(adapter, tgt, {"all": np.ones(sm.D_GROUPS, dtype=bool)}, {"run": "smoke"},
                            n_per_group=4, full=False)
@@ -809,6 +936,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=SEED)
     ap.add_argument("--zero-shot", action="store_true", help="学習せず Pre-trained を採点する（E0）")
     ap.add_argument("--lam", type=float, default=Stage2Settings.lam, help="リハーサルの重み λ（暫定の既定 0.01）")
+    ap.add_argument("--gamma", type=float, default=Stage2Settings.gamma,
+                    help="敵対的損失の重み γ（既定 0 = 足さない。0 より大きければ保存名に _gam{値}）")
     ap.add_argument("--steps", type=int, default=Stage2Settings.steps)
     ap.add_argument("--lr", type=float, default=Stage2Settings.lr, help="学習率（既定 1e-3。既定と違えば保存名に _lr{値}）")
     ap.add_argument("--resume", action="store_true", help="保存済みの最新の ckpt から続ける")
@@ -827,7 +956,7 @@ def settings_from_args(args: argparse.Namespace) -> Stage2Settings:
     Returns:
         Stage 2 の設定
     """
-    return Stage2Settings(lam=args.lam, steps=args.steps, lr=args.lr)
+    return Stage2Settings(lam=args.lam, steps=args.steps, lr=args.lr, gamma=args.gamma)
 
 
 def main() -> None:
@@ -842,6 +971,8 @@ def main() -> None:
         ap.error("--device cuda: この計算機では CUDA が使えない")
     if args.threads < 0:
         ap.error(f"--threads は 0 以上: {args.threads}")
+    if args.gamma < 0:
+        ap.error(f"--gamma は 0 以上: {args.gamma}")
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     if args.smoke:
