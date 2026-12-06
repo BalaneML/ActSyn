@@ -54,7 +54,13 @@ rc: Any = _load("rcgan_model", HERE / "model.py")
 IntArr = npt.NDArray[np.int64]
 Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 NAME_HEAD = "rcgan"
-NAMES: tuple[str, ...] = tuple(f"{NAME_HEAD}_{v}" for v in rc.gg.VARIANTS)      # rcgan_final / rcgan_valbest
+# 登録名 → (Stage 1 の構成, ckpt の種類)。rcgan_ch64 は critic の幅 64 の最終 epoch（2026-12-06 ユーザー決定。
+# 既定の幅 128 は切替 52.8 回に崩れ、幅 64 は 15.1 回に収まった）
+CONFIGS: dict[str, tuple[Any, str]] = {
+    **{f"{NAME_HEAD}_{v}": (rc.RCGANConfig(), v) for v in rc.gg.VARIANTS},
+    f"{NAME_HEAD}_ch64": (rc.RCGANConfig(critic_hidden=64), "final"),
+}
+NAMES: tuple[str, ...] = tuple(CONFIGS)      # rcgan_final / rcgan_valbest / rcgan_ch64
 
 
 class RCGANAdapter(s2c.Stage2Adapter):
@@ -69,7 +75,8 @@ class RCGANAdapter(s2c.Stage2Adapter):
         variant: final / valbest
     """
 
-    def __init__(self, gen: Any, critic: Any, critic_optimizer: dict[str, Any], variant: str, seed: int) -> None:
+    def __init__(self, gen: Any, critic: Any, critic_optimizer: dict[str, Any], variant: str, seed: int,
+                 name: str = "") -> None:
         """
         Args:
             gen: Pre-trained の生成器
@@ -78,7 +85,7 @@ class RCGANAdapter(s2c.Stage2Adapter):
             variant: final / valbest
             seed: Pre-trained の種
         """
-        self.name = f"{NAME_HEAD}_{variant}"
+        self.name = name or f"{NAME_HEAD}_{variant}"
         self.model = gen
         self.critic = critic
         self.opt_d = rc.make_optimizer(critic.parameters())
@@ -145,9 +152,9 @@ def build(name: str, seed: int, device: str) -> RCGANAdapter:
     """
     if name not in NAMES:
         raise ValueError(f"name は {NAMES} のどれか: {name}")
-    variant = name.removeprefix(f"{NAME_HEAD}_")
-    path = rc.ckpt_path(rc.RCGANConfig(), seed, variant)
+    cfg, variant = CONFIGS[name]
+    path = rc.ckpt_path(cfg, seed, variant)
     if not path.exists():
         raise FileNotFoundError(f"{path} が無い。先に src/models/RCGAN/model.py --seed {seed} で Stage 1 を学習する")
     gen, critic, critic_optimizer = rc.load_ckpt(path, device)
-    return RCGANAdapter(gen, critic, critic_optimizer, variant, seed)
+    return RCGANAdapter(gen, critic, critic_optimizer, variant, seed, name)

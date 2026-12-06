@@ -61,7 +61,7 @@ flowchart TD
 
     フラグ:
         --model M        モデル（MODEL_ADAPTERS のキー: lstm / gru_minimal / vae_minimal / ddpm_minimal /
-                         gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / crnngan）
+                         gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup）
         --seed S         種（Pre-trained の ckpt と Stage 2 の乱数）
         --zero-shot      学習せず Pre-trained を採点する（E0）
         --lam V          リハーサルの重み λ（既定 0.01、暫定）
@@ -154,8 +154,12 @@ MODEL_ADAPTERS: dict[str, Path] = {
     # P01 RCGAN（再帰型の条件付き WGAN-GP、2026-12-05）。GAN と同じく 2 つの ckpt を別の名前で登録する
     "rcgan_final": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
     "rcgan_valbest": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
+    "rcgan_ch64": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",   # critic の幅 64（2026-12-06）
     # P02 C-RNN-GAN（LSTM の Pre-trained から敵対的学習、2026-12-06）。リハーサルは最尤で識別器は使わない
     "crnngan": REPO_ROOT / "src" / "models" / "CRNNGAN" / "stage2_adapter.py",
+    # P03 TimeGAN（2026-12-06）。timegan = 比較 D（教師ありの項なし）、timegan_sup = 比較 E（あり）
+    "timegan": REPO_ROOT / "src" / "models" / "TimeGAN" / "stage2_adapter.py",
+    "timegan_sup": REPO_ROOT / "src" / "models" / "TimeGAN" / "stage2_adapter.py",
 }
 
 # 採点（GRU・LSTM の Stage 2 と同じ）
