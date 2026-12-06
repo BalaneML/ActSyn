@@ -22,6 +22,18 @@ critic は 1 日の one-hot の列を LSTM で読み、各スロットの出力�
     - 生成器の大きさは LSTM（H = 64・1 層、42,196）＋ z_proj（1,088）= 43,284。critic は数えない（GAN_Minimal と同じ扱い）
     - 1 epoch = 生成器の更新 14 回（GAN_Minimal と同じ定義）。1,000 epoch 固定。最終 epoch と val 最良の 2 つの ckpt を残す
 
+P04（WGAN-GP-RNN、2026-12-06）で足した切り替え。既定値のままなら P01 と同じ動きで、保存名も変わらない:
+    - loss: "wgan_gp"（既定）・"wgan"（重みの切り詰め ±WGAN_CLIP、RMSprop 5e-5、critic 5 回）・
+      "bce"（標準 GAN、critic の出力を logit として BCE、生成器は非飽和の softplus(−D)、Adam 1e-4・β = (0.5, 0.999)、critic 1 回）
+    - critic の出力は sigmoid を通さないスカラー（bce は損失の側で BCE-with-logits を使う）
+    - critic に BatchNorm は入れない。critic_norm="layer" で LSTM の前後に LayerNorm を入れられる。critic_bidir で双方向 LSTM
+    - n_critic・gp_weight・lr_g・lr_d は設定で上書きできる（None なら loss ごとの既定 LOSS_DEFAULTS）
+    - 勾配ペナルティの値は、どの loss でも計算して記録する（wgan・bce では損失に入れず、記録だけ）
+    - ★勾配ペナルティは、実データの one-hot と生成物を連続の表現の中で混ぜた点で計算する。
+      混ぜた点は one-hot ではないので、離散のデータの上には乗らない（P04 が求める限界の明記）
+    - Fine-tuning は共通の Stage 2 の L_agg + λ·L_pre（L_pre は生成器の GAN 損失）。critic は ATUS だけで学習を続け、
+      JP の個票を判別器に使うことはしない
+
 生成器の構造（スロット s の 1 歩）:
 
 ```mermaid
@@ -59,8 +71,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    RS["real_batches()<br/>ATUS の学習分割のミニバッチ"] --> CR["critic_step × N_CRITIC（5 回）<br/>real = one_hot(sched)、fake = critic_input(rollout(gen, cond)).detach()<br/>loss_d = D(fake) − D(real) + GP_WEIGHT · gradient_penalty"]
-    CR --> GS["generator_loss<br/>cond = 直前の実データの条件<br/>loss_g = −D(critic_input(rollout(gen, cond)))"]
+    RS["real_batches()<br/>ATUS の学習分割のミニバッチ"] --> CR["critic_step × cfg.critic_steps（wgan_gp・wgan は 5、bce は 1）<br/>real = one_hot(sched)、fake = critic_input(rollout(gen, cond)).detach()<br/>wgan_gp: D(fake) − D(real) + cfg.gp_weight · gp<br/>wgan: D(fake) − D(real) の後に重みを ±WGAN_CLIP に切り詰め<br/>bce: BCE(D(real), 1) + BCE(D(fake), 0)"]
+    CR --> GS["generator_loss<br/>cond = 直前の実データの条件<br/>wgan_gp・wgan: −D(fake)、bce: softplus(−D(fake))"]
     GS --> VAL["epoch の終わりに val_wasserstein（雑音を固定）<br/>最小なら val 最良として保存"]
 ```
 
@@ -68,12 +80,15 @@ flowchart TD
     .venv/bin/python src/models/RCGAN/model.py --smoke
     .venv/bin/python src/models/RCGAN/model.py --seed 42 --threads 4                      # C: RCGAN
     .venv/bin/python src/models/RCGAN/model.py --seed 42 --threads 4 --cond-mode none     # B: RGAN（条件なし）
+    .venv/bin/python src/models/RCGAN/model.py --seed 42 --threads 8 --loss bce --resume   # P04: BCE-GAN-RNN
+    .venv/bin/python src/models/RCGAN/model.py --seed 42 --threads 8 --loss wgan --resume  # P04: WGAN-RNN
 
 出力:
     outputs/checkpoints/{頭}{構成}_final{接尾辞}.pt     最終 epoch（生成器・critic・critic の optimizer・設定・学習曲線）
     outputs/checkpoints/{頭}{構成}_valbest{接尾辞}.pt   val 最良
         {頭} は rcgan（cond_mode=none なら rgan）、{構成} は RCGANConfig.tag()（既定 _zs16_h64_ch128）、
         {接尾辞} は種 42 なら空、それ以外は _s{seed}
+    outputs/checkpoints/{頭}{構成}{_ep}{接尾辞}_run/latest.pt   10 epoch ごとの途中保存（--resume で続きから）
 """
 from __future__ import annotations
 
@@ -137,6 +152,35 @@ COND_MODES: tuple[str, ...] = get_args(CondMode)
 FAKE_INPUTS: tuple[str, ...] = get_args(FakeInput)
 ZMode = Literal["step", "first"]
 Z_MODES: tuple[str, ...] = get_args(ZMode)
+# P04（2026-12-06）: 敵対的損失の種類。wgan_gp が P01 の既定、wgan は重みの切り詰め（Arjovsky et al. 2017）、bce は標準の GAN
+GanLoss = Literal["wgan_gp", "wgan", "bce"]
+GAN_LOSSES: tuple[str, ...] = get_args(GanLoss)
+CriticNorm = Literal["none", "layer"]
+CRITIC_NORMS: tuple[str, ...] = get_args(CriticNorm)
+
+
+@dataclasses.dataclass(frozen=True)
+class LossDefaults:
+    """損失ごとの既定の optimizer と critic の更新回数
+
+    Attributes:
+        optimizer: adam / rmsprop
+        lr: 学習率（生成器・critic とも）
+        betas: Adam の β（rmsprop では使わない）
+        n_critic: 生成器 1 回あたりの critic の更新回数
+    """
+    optimizer: str
+    lr: float
+    betas: tuple[float, float]
+    n_critic: int
+
+
+LOSS_DEFAULTS: dict[str, LossDefaults] = {
+    "wgan_gp": LossDefaults("adam", 1e-4, (0.0, 0.9), 5),       # Gulrajani et al. 2017（GAN_Minimal と同じ）
+    "wgan": LossDefaults("rmsprop", 5e-5, (0.0, 0.0), 5),       # Arjovsky et al. 2017 の既定（RMSprop・5e-5・n_critic 5）
+    "bce": LossDefaults("adam", 1e-4, (0.5, 0.999), 1),        # 標準の GAN（DCGAN の β）。学習率は P01 と同じ 1e-4
+}
+WGAN_CLIP = 0.01                     # wgan の critic の重みの切り詰めの幅（Arjovsky et al. 2017）
 
 # 生成器（LSTM_Aggregate と同じ幅・層数）
 HIDDEN: int = lm.HIDDEN              # 64
@@ -149,8 +193,10 @@ LR: float = gg.LR                    # 1e-4
 BETAS: tuple[float, float] = gg.BETAS  # (0, 0.9)
 N_CRITIC: int = gg.N_CRITIC          # 5
 GP_WEIGHT: float = gg.GP_WEIGHT      # 10
+GP_WEIGHT_DEFAULT: float = GP_WEIGHT
 TAU = 1.0                            # straight-through Gumbel の温度
 EPOCHS: int = gg.EPOCHS              # 1000
+SAVE_EVERY = 10                      # 途中保存の間隔（epoch）
 G_STEPS_PER_EPOCH: int = gg.G_STEPS_PER_EPOCH  # 14
 SEED: int = gg.SEED                  # 42
 VAL_NOISE_SEED: int = gg.VAL_NOISE_SEED        # 0
@@ -170,6 +216,13 @@ class RCGANConfig:
         hidden: 生成器の LSTM の幅
         critic_hidden: critic の LSTM の幅
         z_mode: 雑音の入れ方。step = 全スロットに z_t（既定）、first = スロット 0 にだけ z_0（以降は 0。切り分けの実験用）
+        loss: 敵対的損失。wgan_gp（既定）・wgan（重みの切り詰め）・bce（標準の GAN）。P04 の比較用
+        critic_bidir: critic の LSTM を双方向にするか
+        critic_norm: critic の LSTM の入力と出力に掛ける正規化。none（既定）か layer（LayerNorm）。BatchNorm は使わない
+        n_critic: 生成器 1 回あたりの critic の更新回数。None なら損失の既定（LOSS_DEFAULTS）
+        gp_weight: 勾配ペナルティの重み（wgan_gp だけで使う）
+        lr_g: 生成器の学習率。None なら損失の既定
+        lr_d: critic の学習率。None なら損失の既定
     """
     cond_mode: CondMode = "input"
     fake_input: FakeInput = "st"
@@ -177,6 +230,13 @@ class RCGANConfig:
     hidden: int = HIDDEN
     critic_hidden: int = CRITIC_HIDDEN
     z_mode: ZMode = "step"
+    loss: GanLoss = "wgan_gp"
+    critic_bidir: bool = False
+    critic_norm: CriticNorm = "none"
+    n_critic: int | None = None
+    gp_weight: float = GP_WEIGHT_DEFAULT
+    lr_g: float | None = None
+    lr_d: float | None = None
 
     def __post_init__(self) -> None:
         """値の範囲を確かめる
@@ -190,6 +250,30 @@ class RCGANConfig:
             raise ValueError(f"fake_input は {FAKE_INPUTS} のどれか: {self.fake_input}")
         if self.z_mode not in Z_MODES:
             raise ValueError(f"z_mode は {Z_MODES} のどれか: {self.z_mode}")
+        if self.loss not in GAN_LOSSES:
+            raise ValueError(f"loss は {GAN_LOSSES} のどれか: {self.loss}")
+        if self.critic_norm not in CRITIC_NORMS:
+            raise ValueError(f"critic_norm は {CRITIC_NORMS} のどれか: {self.critic_norm}")
+
+    @property
+    def defaults(self) -> LossDefaults:
+        """損失の既定"""
+        return LOSS_DEFAULTS[self.loss]
+
+    @property
+    def critic_steps(self) -> int:
+        """生成器 1 回あたりの critic の更新回数"""
+        return self.n_critic if self.n_critic is not None else self.defaults.n_critic
+
+    @property
+    def lr_gen(self) -> float:
+        """生成器の学習率"""
+        return self.lr_g if self.lr_g is not None else self.defaults.lr
+
+    @property
+    def lr_critic(self) -> float:
+        """critic の学習率"""
+        return self.lr_d if self.lr_d is not None else self.defaults.lr
 
     @property
     def conditional(self) -> bool:
@@ -209,6 +293,20 @@ class RCGANConfig:
             tag += f"_fake_{self.fake_input}"
         if self.z_mode != "step":
             tag += f"_z{self.z_mode}"
+        if self.loss != "wgan_gp":
+            tag += f"_{self.loss}"
+        if self.critic_bidir:
+            tag += "_bidir"
+        if self.critic_norm != "none":
+            tag += f"_{self.critic_norm}norm"
+        if self.n_critic is not None:
+            tag += f"_nc{self.n_critic}"
+        if self.gp_weight != GP_WEIGHT_DEFAULT:
+            tag += f"_gp{self.gp_weight:g}"
+        if self.lr_g is not None:
+            tag += f"_lrg{self.lr_g:g}"
+        if self.lr_d is not None:
+            tag += f"_lrd{self.lr_d:g}"
         return tag
 
 
@@ -366,8 +464,11 @@ class RCGANCritic(nn.Module):
         self.time_embed = nn.Embedding(NUM_SLOTS, ch)
         if cfg.conditional:
             self.cond_embeds, self.cond_proj = make_cond_encoder(ch)
-        self.lstm = nn.LSTM(ch, ch, num_layers=1, batch_first=True)
-        self.out_proj = nn.Linear(ch, 1)
+        self.lstm = nn.LSTM(ch, ch, num_layers=1, batch_first=True, bidirectional=cfg.critic_bidir)
+        out_dim = 2 * ch if cfg.critic_bidir else ch
+        self.norm_in: nn.Module = nn.LayerNorm(ch) if cfg.critic_norm == "layer" else nn.Identity()
+        self.norm_out: nn.Module = nn.LayerNorm(out_dim) if cfg.critic_norm == "layer" else nn.Identity()
+        self.out_proj = nn.Linear(out_dim, 1)
 
     def forward(self, x: torch.Tensor, cond_idx: torch.Tensor) -> torch.Tensor:
         """critic の値
@@ -383,8 +484,8 @@ class RCGANCritic(nn.Module):
         if self.cfg.conditional:
             c = self.cond_proj(torch.cat([emb(cond_idx[:, i]) for i, emb in enumerate(self.cond_embeds)], dim=1))
             inp = inp + c[:, None, :]
-        h, _ = self.lstm(inp)                                                       # (B, 96, CH)
-        return self.out_proj(h).squeeze(2).mean(dim=1)
+        h, _ = self.lstm(self.norm_in(inp))                                         # (B, 96, CH) か (B, 96, 2CH)
+        return self.out_proj(self.norm_out(h)).squeeze(2).mean(dim=1)
 
 
 # ============================================================
@@ -422,7 +523,14 @@ def generate(gen: RCGANGenerator, cond_idx: torch.Tensor, generator: torch.Gener
 
 def critic_step(gen: RCGANGenerator, critic: RCGANCritic, opt_d: torch.optim.Optimizer, cond_idx: torch.Tensor,
                 sched: torch.Tensor) -> dict[str, float]:
-    """critic を 1 回更新する: loss_d = mean D(fake) − mean D(real) + GP_WEIGHT · GP（GAN_Minimal と同じ式）
+    """critic を 1 回更新する。式は critic.cfg.loss で決まる
+
+    Note:
+        wgan_gp: loss_d = mean D(fake) − mean D(real) + gp_weight · GP（GAN_Minimal と同じ式）
+        wgan:    loss_d = mean D(fake) − mean D(real)。更新の後に critic の重みを [−WGAN_CLIP, WGAN_CLIP] に切り詰める
+        bce:     D の値を logit とみなし、loss_d = BCE(D(real), 1) + BCE(D(fake), 0)
+        GP は wgan・bce でも計算して記録する（損失には入れない。critic の滑らかさを 3 つで比べるため）。
+        補間 ε·real + (1 − ε)·fake は one-hot の間の連続な点で、離散の実データが取りうる点とは限らない
 
     Args:
         gen: 生成器（更新しない）
@@ -439,17 +547,31 @@ def critic_step(gen: RCGANGenerator, critic: RCGANCritic, opt_d: torch.optim.Opt
     real = F.one_hot(sched, NUM_ACT).float()
     with torch.no_grad():
         fake = critic_input(generate(gen, cond_idx, None), critic.cfg.fake_input)
-    d_real, d_fake = critic(real, cond_idx).mean(), critic(fake, cond_idx).mean()
-    gp = gg.gradient_penalty(critic, real, fake, cond_idx)
-    loss_d = d_fake - d_real + GP_WEIGHT * gp
+    cfg = critic.cfg
+    out_real, out_fake = critic(real, cond_idx), critic(fake, cond_idx)
+    d_real, d_fake = out_real.mean(), out_fake.mean()
+    if cfg.loss == "wgan_gp":
+        gp = gg.gradient_penalty(critic, real, fake, cond_idx)
+        loss_d = d_fake - d_real + cfg.gp_weight * gp
+    else:
+        gp = gg.gradient_penalty(critic, real, fake, cond_idx).detach()
+        if cfg.loss == "wgan":
+            loss_d = d_fake - d_real
+        else:
+            loss_d = (F.binary_cross_entropy_with_logits(out_real, torch.ones_like(out_real))
+                      + F.binary_cross_entropy_with_logits(out_fake, torch.zeros_like(out_fake)))
     opt_d.zero_grad(set_to_none=True)
     loss_d.backward()
     opt_d.step()
+    if cfg.loss == "wgan":
+        with torch.no_grad():
+            for p in critic.parameters():
+                p.clamp_(-WGAN_CLIP, WGAN_CLIP)
     return {"loss_d": loss_d.item(), "w_est": (d_real - d_fake).item(), "gp": gp.item()}
 
 
 def generator_loss(gen: RCGANGenerator, critic: RCGANCritic, cond_idx: torch.Tensor) -> torch.Tensor:
-    """生成器の損失 −mean D(G(z, c))。critic には勾配を溜めない（requires_grad を切る）
+    """生成器の損失。wgan_gp・wgan は −mean D(G(z, c))、bce は −mean log σ(D(G(z, c)))。critic には勾配を溜めない
 
     Args:
         gen: 生成器
@@ -462,7 +584,10 @@ def generator_loss(gen: RCGANGenerator, critic: RCGANCritic, cond_idx: torch.Ten
     for p in critic.parameters():
         p.requires_grad_(False)
     fake = critic_input(generate(gen, cond_idx, None), critic.cfg.fake_input)
-    return -critic(fake, cond_idx).mean()
+    out = critic(fake, cond_idx)
+    if critic.cfg.loss == "bce":
+        return F.softplus(-out).mean()
+    return -out.mean()
 
 
 def val_wasserstein(gen: RCGANGenerator, critic: RCGANCritic, loader: DataLoader) -> float:
@@ -495,9 +620,24 @@ def val_wasserstein(gen: RCGANGenerator, critic: RCGANCritic, loader: DataLoader
 # ============================================================
 # 4. 学習と読み込み
 # ============================================================
-def make_optimizer(params: Iterator[nn.Parameter]) -> torch.optim.Optimizer:
-    """WGAN-GP の標準の Adam（GAN_Minimal と同じ）"""
-    return gg.make_optimizer(params)
+def make_optimizer(params: Iterator[nn.Parameter], cfg: RCGANConfig | None = None,
+                   role: Literal["gen", "critic"] = "critic") -> torch.optim.Optimizer:
+    """optimizer。cfg が None か既定の構成なら WGAN-GP の標準の Adam（GAN_Minimal と同じ）
+
+    Args:
+        params: 更新するパラメータ
+        cfg: 構成。損失の既定（LOSS_DEFAULTS）と lr_g・lr_d を使う
+        role: gen なら lr_gen、critic なら lr_critic
+
+    Returns:
+        Adam か RMSprop
+    """
+    if cfg is None:
+        return gg.make_optimizer(params)
+    lr = cfg.lr_gen if role == "gen" else cfg.lr_critic
+    if cfg.defaults.optimizer == "rmsprop":
+        return torch.optim.RMSprop(params, lr=lr)
+    return torch.optim.Adam(params, lr=lr, betas=cfg.defaults.betas)
 
 
 @torch.no_grad()
@@ -521,8 +661,8 @@ def switch_probe(gen: RCGANGenerator, per_group: int = 8) -> float:
 
 
 def train(cfg: RCGANConfig = RCGANConfig(), epochs: int = EPOCHS, seed: int = SEED, device: str = DEVICE,
-          save: bool = True) -> tuple[RCGANGenerator, RCGANCritic, dict[str, list[float]]]:
-    """WGAN-GP を固定の epoch 数だけ学習し、最終 epoch と val 最良の 2 つの ckpt を保存する
+          save: bool = True, resume: bool = False) -> tuple[RCGANGenerator, RCGANCritic, dict[str, list[float]]]:
+    """敵対的学習を固定の epoch 数だけ行い、最終 epoch と val 最良の 2 つの ckpt を保存する
 
     Args:
         cfg: 構成, default=RCGANConfig()
@@ -530,9 +670,13 @@ def train(cfg: RCGANConfig = RCGANConfig(), epochs: int = EPOCHS, seed: int = SE
         seed: 学習の乱数の種, default=SEED=42
         device: 学習するデバイス, default=DEVICE="cpu"
         save: False なら何も保存しない
+        resume: True なら run_dir の latest.pt から続ける（SAVE_EVERY epoch ごとに保存。SQUID の時間切れに備える）
 
     Returns:
         (最終 epoch の生成器, 最終 epoch の critic, 学習曲線 {"epoch", "loss_d", "w_est", "gp", "loss_g", "val_w", "sec"})
+
+    Note:
+        再開はビット単位では一致しない（実データのミニバッチの並びを epoch の途中から再現しないため）
 
     Raises:
         ValueError: epochs < 1 のとき
@@ -542,7 +686,7 @@ def train(cfg: RCGANConfig = RCGANConfig(), epochs: int = EPOCHS, seed: int = SE
     torch.manual_seed(seed)
     train_part, val_part = gm.load_split()
     gen, critic = RCGANGenerator(cfg).to(device), RCGANCritic(cfg).to(device)
-    opt_g, opt_d = make_optimizer(gen.parameters()), make_optimizer(critic.parameters())
+    opt_g, opt_d = make_optimizer(gen.parameters(), cfg, "gen"), make_optimizer(critic.parameters(), cfg, "critic")
     reals = gg.real_batches(gm.make_loader(train_part, shuffle=True))
     val_loader = gm.make_loader(val_part, shuffle=False)
     print(f"device={device}  cfg={cfg}  train={len(train_part.sched)}  val={len(val_part.sched)}  "
@@ -551,7 +695,19 @@ def train(cfg: RCGANConfig = RCGANConfig(), epochs: int = EPOCHS, seed: int = SE
     history: dict[str, list[float]] = {k: [] for k in ("epoch", "loss_d", "w_est", "gp", "loss_g", "val_w", "sec")}
     best_val, best_epoch = math.inf, 0
     best: dict[str, Any] | None = None
-    for ep in range(1, epochs + 1):
+    start = 1
+    latest = run_dir(cfg, seed, epochs) / "latest.pt"
+    if resume and latest.exists():
+        ck = torch.load(latest, map_location="cpu", weights_only=False)
+        gen.load_state_dict(ck["gen"])
+        critic.load_state_dict(ck["critic"])
+        opt_g.load_state_dict(ck["opt_g"])
+        opt_d.load_state_dict(ck["opt_d"])
+        torch.set_rng_state(ck["torch_rng"])
+        history, best, best_val, best_epoch = ck["history"], ck["best"], ck["best_val"], ck["best_epoch"]
+        start = ck["epoch"] + 1
+        print(f"[resume] {latest} の epoch {start - 1} から続ける", flush=True)
+    for ep in range(start, epochs + 1):
         t0 = time.perf_counter()
         gen.train()
         critic.train()
@@ -559,7 +715,7 @@ def train(cfg: RCGANConfig = RCGANConfig(), epochs: int = EPOCHS, seed: int = SE
         for _ in range(G_STEPS_PER_EPOCH):
             cond_idx = torch.empty(0)
             log: dict[str, float] = {}
-            for _ in range(N_CRITIC):
+            for _ in range(cfg.critic_steps):
                 cond_idx, sched, _ = next(reals)
                 cond_idx, sched = cond_idx.to(device), sched.to(device)
                 log = critic_step(gen, critic, opt_d, cond_idx, sched)
@@ -580,6 +736,13 @@ def train(cfg: RCGANConfig = RCGANConfig(), epochs: int = EPOCHS, seed: int = SE
         if val_w < best_val:
             best_val, best_epoch = val_w, ep
             best = snapshot(gen, critic, opt_d)
+        if save and (ep % SAVE_EVERY == 0 or ep == epochs):
+            latest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = latest.with_suffix(".tmp")
+            torch.save({"gen": gen.state_dict(), "critic": critic.state_dict(), "opt_g": opt_g.state_dict(),
+                        "opt_d": opt_d.state_dict(), "torch_rng": torch.get_rng_state(), "history": history,
+                        "best": best, "best_val": best_val, "best_epoch": best_epoch, "epoch": ep}, tmp)
+            tmp.replace(latest)
     print(f"val 最良: epoch {best_epoch}（val W {best_val:.4f}）", flush=True)
     if save:
         assert best is not None
@@ -608,7 +771,7 @@ def save_ckpt(state: dict[str, Any], path: Path, cfg: RCGANConfig, seed: int,
               extra: dict[str, Any] | None = None) -> None:
     """snapshot の状態と出所の記録（config。構成 rcgan_cfg を含む）を保存する"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    config: dict[str, Any] = {"rcgan_cfg": dataclasses.asdict(cfg), "n_critic": N_CRITIC, "gp_weight": GP_WEIGHT,
+    config: dict[str, Any] = {"rcgan_cfg": dataclasses.asdict(cfg), "n_critic": cfg.critic_steps, "gp_weight": cfg.gp_weight,
                               "lr": LR, "betas": BETAS, "tau": TAU, "seed": seed}
     if extra is not None:
         config.update(extra)
@@ -623,6 +786,12 @@ def load_ckpt(path: Path, device: str = DEVICE) -> tuple[RCGANGenerator, RCGANCr
     gen.load_state_dict(ckpt["generator"])
     critic.load_state_dict(ckpt["critic"])
     return gen.eval(), critic.eval(), ckpt["critic_optimizer"]
+
+
+def run_dir(cfg: RCGANConfig, seed: int, epochs: int = EPOCHS) -> Path:
+    """途中保存（latest.pt）の置き場所"""
+    ep_tag = "" if epochs == EPOCHS else f"_ep{epochs}"
+    return CKPT_DIR / f"{cfg.head()}{cfg.tag()}{ep_tag}{lm.run_suffix(seed)}_run"
 
 
 def ckpt_path(cfg: RCGANConfig, seed: int, variant: str, epochs: int = EPOCHS) -> Path:
@@ -682,6 +851,14 @@ def main() -> None:
     ap.add_argument("--fake-input", choices=FAKE_INPUTS, default="st")
     ap.add_argument("--critic-hidden", type=int, default=CRITIC_HIDDEN)
     ap.add_argument("--z-mode", choices=Z_MODES, default="step")
+    ap.add_argument("--loss", choices=GAN_LOSSES, default="wgan_gp", help="P04: 敵対的損失の種類")
+    ap.add_argument("--critic-bidir", action="store_true", help="critic の LSTM を双方向にする")
+    ap.add_argument("--critic-norm", choices=CRITIC_NORMS, default="none", help="critic の LayerNorm")
+    ap.add_argument("--n-critic", type=int, default=None, help="critic の更新回数。省略すると損失の既定")
+    ap.add_argument("--gp-weight", type=float, default=GP_WEIGHT_DEFAULT)
+    ap.add_argument("--lr-g", type=float, default=None, help="生成器の学習率。省略すると損失の既定")
+    ap.add_argument("--lr-d", type=float, default=None, help="critic の学習率。省略すると損失の既定")
+    ap.add_argument("--resume", action="store_true", help="途中保存（latest.pt）から続ける")
     ap.add_argument("--device", choices=("cpu", "mps", "cuda"), default=DEVICE)
     ap.add_argument("--threads", type=int, default=0, help="CPU の計算のスレッド数。0 なら torch の既定")
     ap.add_argument("--smoke", action="store_true")
@@ -689,12 +866,13 @@ def main() -> None:
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     cfg = RCGANConfig(cond_mode=args.cond_mode, fake_input=args.fake_input, critic_hidden=args.critic_hidden,
-                      z_mode=args.z_mode)
+                      z_mode=args.z_mode, loss=args.loss, critic_bidir=args.critic_bidir, critic_norm=args.critic_norm,
+                      n_critic=args.n_critic, gp_weight=args.gp_weight, lr_g=args.lr_g, lr_d=args.lr_d)
     if args.smoke:
         smoke(cfg, args.device)
         return
     print(f"[config] seed={args.seed} epochs={args.epochs} device={args.device} cfg={cfg}")
-    train(cfg, epochs=args.epochs, seed=args.seed, device=args.device)
+    train(cfg, epochs=args.epochs, seed=args.seed, device=args.device, resume=args.resume)
 
 
 if __name__ == "__main__":

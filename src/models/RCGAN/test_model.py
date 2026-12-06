@@ -12,6 +12,9 @@ P01 RCGAN（model.py・stage2_adapter.py）の単体テスト
     h. ckpt: 生成器・critic・critic の optimizer・構成が保存して読み戻せる
     i. 共通の Stage 2 で回せて（critic も auxiliary_step で学習を続ける）、途中の ckpt からの再開が止めずに回した結果と
        ビット単位で一致する
+    j. P04 の損失: wgan_gp・wgan・bce の critic_step が有限、wgan は重みを切り詰める、bce の生成器の損失は softplus(−D)、
+       双方向・LayerNorm の critic が動く、optimizer と critic の更新回数が損失の既定に従う、保存名の印
+    k. 途中保存からの再開: 2 epoch 目の latest.pt があれば 3 epoch 目から続く
 
     .venv/bin/python src/models/RCGAN/test_model.py
 """
@@ -201,6 +204,54 @@ def test_common_loop_resume() -> None:
     print("i. 共通の Stage 2 で回せる（critic も学習）・再開がビット単位で一致: OK")
 
 
+def test_p04_losses() -> None:
+    """j. P04 の損失・critic の部品・optimizer・保存名"""
+    sched = torch.randint(0, sm.NUM_ACT, (8, sm.NUM_SLOTS), generator=_gen(7))
+    for loss in rc.GAN_LOSSES:
+        cfg = rc.RCGANConfig(loss=loss, critic_bidir=(loss == "bce"), critic_norm="layer" if loss == "wgan" else "none")
+        gen, critic = _nets(cfg)
+        opt_d = rc.make_optimizer(critic.parameters(), cfg, "critic")
+        log = rc.critic_step(gen, critic, opt_d, _cond(8), sched)
+        assert all(np.isfinite(v) for v in log.values()), (loss, log)
+        if loss == "wgan":
+            assert max(float(p.abs().max()) for p in critic.parameters()) <= rc.WGAN_CLIP + 1e-7
+            assert isinstance(opt_d, torch.optim.RMSprop) and cfg.critic_steps == 5
+        if loss == "bce":
+            assert cfg.critic_steps == 1 and opt_d.param_groups[0]["betas"] == (0.5, 0.999)
+        torch.manual_seed(3)
+        g_loss = rc.generator_loss(gen, critic, _cond(8))
+        assert torch.isfinite(g_loss) and (float(g_loss) > 0 if loss == "bce" else True)
+    assert rc.RCGANConfig(loss="bce", critic_hidden=64).tag() == "_zs16_h64_ch64_bce"
+    assert rc.RCGANConfig(critic_bidir=True, critic_norm="layer", lr_d=3e-4).tag() == "_zs16_h64_ch128_bidir_layernorm_lrd0.0003"
+    default_opt = rc.make_optimizer(_nets()[1].parameters(), rc.RCGANConfig(), "critic")
+    assert default_opt.param_groups[0]["lr"] == rc.LR and default_opt.param_groups[0]["betas"] == rc.BETAS
+    print("j. P04 の損失・critic の部品・optimizer・保存名: OK")
+
+
+def test_train_resume() -> None:
+    """k. latest.pt からの再開"""
+    with tempfile.TemporaryDirectory() as tmp:
+        orig = rc.CKPT_DIR
+        rc.CKPT_DIR = Path(tmp)
+        orig_steps = rc.G_STEPS_PER_EPOCH
+        rc.G_STEPS_PER_EPOCH = 1
+        try:
+            cfg = rc.RCGANConfig(loss="bce")
+            rc.train(cfg, epochs=2, save=True)
+            latest = rc.run_dir(cfg, 42, 2) / "latest.pt"
+            assert torch.load(latest, weights_only=False)["epoch"] == 2
+            ck = torch.load(latest, weights_only=False)
+            ck["epoch"] = 1
+            ck["history"] = {k: v[:1] for k, v in ck["history"].items()}
+            torch.save(ck, latest)
+            _, _, hist = rc.train(cfg, epochs=2, save=True, resume=True)
+        finally:
+            rc.CKPT_DIR = orig
+            rc.G_STEPS_PER_EPOCH = orig_steps
+    assert hist["epoch"] == [1.0, 2.0]
+    print("k. 途中保存からの再開: OK")
+
+
 if __name__ == "__main__":
     test_size()
     test_generate()
@@ -211,4 +262,6 @@ if __name__ == "__main__":
     test_val_deterministic()
     test_ckpt_roundtrip()
     test_common_loop_resume()
+    test_p04_losses()
+    test_train_resume()
     print("all OK")

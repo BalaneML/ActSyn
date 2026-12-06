@@ -88,7 +88,7 @@ class RCGANAdapter(s2c.Stage2Adapter):
         self.name = name or f"{NAME_HEAD}_{variant}"
         self.model = gen
         self.critic = critic
-        self.opt_d = rc.make_optimizer(critic.parameters())
+        self.opt_d = rc.make_optimizer(critic.parameters(), critic.cfg, "critic")
         self.opt_d.load_state_dict(critic_optimizer)
         self.variant = variant
         self.seed = seed
@@ -115,7 +115,7 @@ class RCGANAdapter(s2c.Stage2Adapter):
         dev = next(self.model.parameters()).device
         self.critic.train()
         log: dict[str, float] = {}
-        for _ in range(rc.N_CRITIC):
+        for _ in range(self.critic.cfg.critic_steps):
             cond_idx, sched, _ = next_batch()
             log = rc.critic_step(self.model, self.critic, self.opt_d, cond_idx.to(dev), sched.to(dev))
         return {f"critic_{k}": v for k, v in log.items()}
@@ -140,7 +140,7 @@ class RCGANAdapter(s2c.Stage2Adapter):
     def config(self) -> dict[str, Any]:
         """ckpt の config に書く情報（Pre-trained の ckpt の名前と critic の更新回数）"""
         path = rc.ckpt_path(self.model.cfg, self.seed, self.variant)
-        return {"stage1_ckpt": path.name, "n_critic": rc.N_CRITIC}
+        return {"stage1_ckpt": path.name, "n_critic": self.critic.cfg.critic_steps}
 
 
 def build(name: str, seed: int, device: str) -> RCGANAdapter:
