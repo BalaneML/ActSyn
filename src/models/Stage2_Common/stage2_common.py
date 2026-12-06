@@ -61,7 +61,8 @@ flowchart TD
 
     フラグ:
         --model M        モデル（MODEL_ADAPTERS のキー: lstm / gru_minimal / vae_minimal / ddpm_minimal /
-                         gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup）
+                         gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup /
+                         attn_lstm / attn_gru / attn_{lstm,gru}_dot / attn_{lstm,gru}_multihead）
         --seed S         種（Pre-trained の ckpt と Stage 2 の乱数）
         --zero-shot      学習せず Pre-trained を採点する（E0）
         --lam V          リハーサルの重み λ（既定 0.01、暫定）
@@ -160,6 +161,10 @@ MODEL_ADAPTERS: dict[str, Path] = {
     # P03 TimeGAN（2026-12-06）。timegan = 比較 D（教師ありの項なし）、timegan_sup = 比較 E（あり）
     "timegan": REPO_ROOT / "src" / "models" / "TimeGAN" / "stage2_adapter.py",
     "timegan_sup": REPO_ROOT / "src" / "models" / "TimeGAN" / "stage2_adapter.py",
+    # P06 Attention RNN（2026-12-06）。attn_{lstm,gru} は additive、_dot・_multihead は注意の方式の比較
+    **{name: REPO_ROOT / "src" / "models" / "AttentionRNN" / "stage2_adapter.py"
+       for name in ("attn_lstm", "attn_gru", "attn_lstm_dot", "attn_gru_dot",
+                    "attn_lstm_multihead", "attn_gru_multihead")},
 }
 
 # 採点（GRU・LSTM の Stage 2 と同じ）
