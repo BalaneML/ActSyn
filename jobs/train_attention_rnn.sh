@@ -12,9 +12,12 @@
 # 投入:
 #   jobs/submit.sh jobs/train_attention_rnn.sh
 #   構成を絞る: NAMES="attn_lstm attn_gru" jobs/submit.sh -v NAMES jobs/train_attention_rnn.sh
-#   種を変える: SEED=43 を足して -v に SEED も入れる
+#   種を変える: SEEDS="43 44 45 46" を足して -v に SEEDS も入れる（種 × 構成をすべて並べて回す）
+#   基準も回す: NAMES に lstm・gru_minimal を入れると、Stage 1 と図を飛ばして E0 と Stage 2 だけ回す
+#     例: SEEDS="43 44 45 46" NAMES="attn_lstm attn_gru lstm gru_minimal" THREADS=2 jobs/submit.sh -v SEEDS,NAMES,THREADS jobs/train_attention_rnn.sh
 #
-# NAMES は共通の Stage 2 の登録名（attn_{lstm,gru}[_dot|_multihead]）。1 本あたり THREADS スレッド（既定 6、6 本で 36 / 38 コア）。
+# NAMES は共通の Stage 2 の登録名（attn_{lstm,gru}[_dot|_multihead]、lstm、gru_minimal）。1 本あたり THREADS スレッド
+# （既定 6、6 本で 36 / 38 コア）。lstm・gru_minimal の Stage 1 の ckpt は先に outputs/checkpoints/ に置いておく。
 # 出力が既にある段は飛ばす。Stage 2 は --resume で続きから回すので、時間切れで止まっても同じコマンドで投入し直せば続く。
 # Stage 1 は途中保存が無い（早期終了つき、epoch の上限 1,000）。手元の M4（6 スレッド）で 1 epoch は additive 2.3 秒・
 # dot 0.7 秒・multihead 1.0 秒（2026-12-06）なので、上限まで回っても additive で約 40 分。
@@ -29,55 +32,75 @@
 cd "${PBS_O_WORKDIR}"
 source jobs/_common.sh
 
-SEED="${SEED:-42}"
+SEEDS="${SEEDS:-${SEED:-42}}"
 THREADS="${THREADS:-6}"
 NAMES="${NAMES:-attn_lstm attn_gru attn_lstm_dot attn_gru_dot attn_lstm_multihead attn_gru_multihead}"
-SUFFIX=""
-[ "${SEED}" != "42" ] && SUFFIX="_s${SEED}"
 LOGDIR="${REPO}/outputs/logs"
 mkdir -p "${LOGDIR}"
-echo "seed=${SEED} threads=${THREADS} names=${NAMES} host=$(hostname) commit=$(git rev-parse --short HEAD)"
+echo "seeds=${SEEDS} threads=${THREADS} names=${NAMES} host=$(hostname) commit=$(git rev-parse --short HEAD)"
 
-# 1 つの構成を最後まで回す。引数: 登録名
+# 1 つの構成・種を最後まで回す。引数: 登録名、種
 run_one() {
-    local name="$1"
-    local rest="${name#attn_}"
-    local cell="${rest%%_*}"
-    local att="additive"
-    [ "${rest}" != "${cell}" ] && att="${rest#*_}"
-    local att_tag="${att}"
-    [ "${att}" = "multihead" ] && att_tag="multihead4"
-    local tag="_${att_tag}_h64_wd0.01"
-    local stage1="${REPO}/outputs/checkpoints/attn_${cell}${tag}${SUFFIX}.pt"
-    local e0="${REPO}/data/processed/aggregates/stage2_common_${name}${tag}_seed${SEED}_zeroshot.csv"
-    local log="${LOGDIR}/attn_${name}_s${SEED}.log"
+    local name="$1" seed="$2"
+    local suffix=""
+    [ "${seed}" != "42" ] && suffix="_s${seed}"
+    local log="${LOGDIR}/attn_${name}_s${seed}.log"
+    local tag cell="" att=""
     export OMP_NUM_THREADS="${THREADS}"
-    if [ -f "${stage1}" ]; then
-        echo "=== ${name} Stage 1: ${stage1} があるので飛ばす ===" >> "${log}"
-    else
-        echo "=== ${name} Stage 1 ===" >> "${log}"
-        run_cpu python src/models/AttentionRNN/model.py --cell "${cell}" --attention "${att}" --seed "${SEED}" \
-            --threads "${THREADS}" >> "${log}" 2>&1 || return 1
-    fi
+    case "${name}" in
+        lstm|gru_minimal)
+            # 基準: Stage 1 は既存の ckpt、図は無い
+            tag="_time_learned_h64_wd0.01"
+            local prefix="lstm_aggregate"
+            [ "${name}" = "gru_minimal" ] && prefix="gru_minimal"
+            local stage1="${REPO}/outputs/checkpoints/${prefix}${tag}${suffix}.pt"
+            if [ ! -f "${stage1}" ]; then
+                echo "=== ${name} Stage 1: ${stage1} が無い ===" >> "${log}"
+                return 1
+            fi
+            ;;
+        *)
+            local rest="${name#attn_}"
+            cell="${rest%%_*}"
+            att="additive"
+            [ "${rest}" != "${cell}" ] && att="${rest#*_}"
+            local att_tag="${att}"
+            [ "${att}" = "multihead" ] && att_tag="multihead4"
+            tag="_${att_tag}_h64_wd0.01"
+            local stage1="${REPO}/outputs/checkpoints/attn_${cell}${tag}${suffix}.pt"
+            if [ -f "${stage1}" ]; then
+                echo "=== ${name} Stage 1: ${stage1} があるので飛ばす ===" >> "${log}"
+            else
+                echo "=== ${name} Stage 1 ===" >> "${log}"
+                run_cpu python src/models/AttentionRNN/model.py --cell "${cell}" --attention "${att}" --seed "${seed}" \
+                    --threads "${THREADS}" >> "${log}" 2>&1 || return 1
+            fi
+            ;;
+    esac
+    local e0="${REPO}/data/processed/aggregates/stage2_common_${name}${tag}_seed${seed}_zeroshot.csv"
     if [ -f "${e0}" ]; then
         echo "=== ${name} E0: ${e0} があるので飛ばす ===" >> "${log}"
     else
         echo "=== ${name} E0 ===" >> "${log}"
-        run_cpu python src/models/Stage2_Common/stage2_common.py --model "${name}" --seed "${SEED}" --zero-shot \
+        run_cpu python src/models/Stage2_Common/stage2_common.py --model "${name}" --seed "${seed}" --zero-shot \
             --threads "${THREADS}" >> "${log}" 2>&1 || return 1
     fi
     echo "=== ${name} Stage 2 ===" >> "${log}"
-    run_cpu python src/models/Stage2_Common/stage2_common.py --model "${name}" --seed "${SEED}" --resume \
+    run_cpu python src/models/Stage2_Common/stage2_common.py --model "${name}" --seed "${seed}" --resume \
         --threads "${THREADS}" >> "${log}" 2>&1 || return 1
-    echo "=== ${name} 注意の重み ===" >> "${log}"
-    run_cpu python src/models/AttentionRNN/plot_attention.py --cell "${cell}" --attention "${att}" --seed "${SEED}" \
-        >> "${log}" 2>&1 || return 1
+    if [ -n "${cell}" ]; then
+        echo "=== ${name} 注意の重み ===" >> "${log}"
+        run_cpu python src/models/AttentionRNN/plot_attention.py --cell "${cell}" --attention "${att}" --seed "${seed}" \
+            >> "${log}" 2>&1 || return 1
+    fi
 }
 
 pids=()
-for name in ${NAMES}; do
-    run_one "${name}" &
-    pids+=($!)
+for seed in ${SEEDS}; do
+    for name in ${NAMES}; do
+        run_one "${name}" "${seed}" &
+        pids+=($!)
+    done
 done
 status=0
 for pid in "${pids[@]}"; do
