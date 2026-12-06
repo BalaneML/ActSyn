@@ -1,0 +1,462 @@
+"""
+eval_candidates.py
+==================
+候補モデル P01〜P07 を、LSTM・GRU・SA と同じ評価（eval_overview の一覧表）で比べる（2026-12-06 のユーザー決定）。
+notebooks/eval_candidates/eval_candidates.ipynb から呼ぶ。表は eval_overview.py の関数をそのまま使い、
+ここには候補モデル用の図と、P07 の学習の記録・P06 の種の幅を読む関数だけを置く。
+
+比べる手法は group_eval_data.CANDIDATE_METHODS（種 42）:
+    LSTM・GRU の Pre-trained / Fine-tuned、SA、P01 RCGAN（critic の幅 64）、P02 C-RNN-GAN（= P07 の B）、
+    P03 TimeGAN（教師ありの項なし・あり）、P06 Attention RNN（2 つの再帰の層 × 3 つの注意）、
+    P07（A：LSTM を写した生成器、C：adv、§3-C：fm、D：pf。γ = 0.001・0.01・0.1・1）。
+    P04 は Stage 2 が未決なので入れていない
+
+★Pre-trained が別の Arm と同じ手法（P03 の教師あり、P07 の γ > 0）は、図の白抜きの丸に元の Arm の Pre-trained を
+  描く（PRE_OF）。表では Fine-tuned の列だけが出る
+
+データフロー:
+
+```mermaid
+flowchart TD
+    CM["ge.CANDIDATE_METHODS"] --> BO["build(seed)<br/>= eo.build_overview(seed, methods=CANDIDATE_METHODS)"]
+    BO --> TB["ov.table（縦持ち）"]
+    TB --> CP["candidate_panels(table, keys, title)<br/>行 = 手法、白抜き = Pre、塗り = Fine"]
+    TB --> GT["gamma_table(table, keys)<br/>P07 の γ ごとの値"]
+    GT --> GC["gamma_curves(table, keys, title)"]
+    HC["outputs/checkpoints/{stem}/history.csv"] --> LH["load_histories(seed)<br/>Arm のキー → 1 step ごとの記録"]
+    LH --> GP["gradient_panels(histories)<br/>cos・勾配の大きさの比・rate_mse"]
+    SC["data/processed/aggregates/{stem}.csv（種 42〜46）"] --> SS["seed_spread(names, seeds)<br/>model・seed・stage・metric・value"]
+    SS --> SP["seed_panels(spread, keys)"]
+```
+"""
+from __future__ import annotations
+
+import math
+import textwrap
+from pathlib import Path
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.ticker import NullFormatter
+
+import eval_overview as eo
+import eval_overview_plots as eop
+
+ge = eo.ge
+mp = ge.mp
+sc = eo.sc
+aa: Any = sc._load("stage2_adapter_adversarialft", sc.MODEL_ADAPTERS["advft_gan_adv"])
+
+TABLE_NAME = "eval_candidates"          # outputs/eval_overview/eval_candidates_seed{種}.csv
+
+# ------------------------------------------------------------
+# 手法の並びと色
+# ------------------------------------------------------------
+# Pre-trained が別の Arm と同じ手法 → その Pre-trained の method key
+PRE_OF: dict[str, str] = {
+    "timegan_sup": "timegan_pre",
+    **{k: "advft_gan_none_pre" for k in mp.CANDIDATE_ARMS if k.startswith(("advft_gan_adv_", "advft_gan_fm_"))},
+    **{k: "advft_pf_none_pre" for k in mp.CANDIDATE_ARMS if k.startswith("advft_pf_pf_")},
+}
+
+# 系統の色。行の名前で手法を見分けるので、色は系統をまとめる補助（dataviz の参照パレットの 1〜3 は
+# validate_palette.js --pairs all で合格、2026-12-06）。基準（LSTM・GRU・SA）は文字の色
+FAMILY_COLORS: dict[str, str] = {"基準": "#191919", "GAN 系（P01〜P03）": "#f47230", "P06 Attention": "#00b894",
+                                 "P07 敵対的損失": "#257de0"}
+INK = eop.INK
+ATUS_COLOR = eop.ATUS_COLOR
+BASE_COLOR = eop.BASE_COLOR
+# P07 の 3 つの敵対的損失（参照パレットの 1〜3）と、γ の順序の色（参照パレットの青の段 250・400・550・650）
+MODE_COLORS: dict[str, str] = {"adv": "#257de0", "fm": "#f47230", "pf": "#00b894"}
+MODE_LABELS: dict[str, str] = {"adv": "C adv（識別器を更新）", "fm": "§3-C fm（識別器を固定）",
+                               "pf": "D pf（隠れ状態の識別器）"}
+GAMMAS: tuple[float, ...] = (0.001, 0.01, 0.1, 1.0)
+GAMMA_COLORS: tuple[str, ...] = ("#84b9f3", "#338ced", "#1b64be", "#0f4a96")
+
+
+def family_of(arm: str) -> str:
+    """Arm のキー（SA は "sa"）→ 系統の名前（FAMILY_COLORS のキー）"""
+    if arm in ("lstm", "gru_minimal", "sa"):
+        return "基準"
+    if arm.startswith("attn_"):
+        return "P06 Attention"
+    if arm.startswith("advft_") and arm != "advft_gan_none":
+        return "P07 敵対的損失"
+    return "GAN 系（P01〜P03）"
+
+
+def rows() -> list[tuple[str, str, str, str]]:
+    """candidate_panels の行（上から）。(行の名前, Pre の method key, Fine の method key, 系統)
+
+    Note:
+        SA は Pre/Fine を持たないので、Pre・Fine の両方に "sa" を入れる（_draw_rows でひし形 1 つにする）
+    """
+    out: list[tuple[str, str, str, str]] = []
+    for arm, label in ge.CANDIDATE_LABELS.items():
+        pre = f"{arm}_pre" if "pre" in mp.arm_of(arm).stages else PRE_OF[arm]
+        out.append((label, pre, f"{arm}_fine", family_of(arm)))
+        if arm == "gru_minimal":
+            out.append(("SA", "sa", "sa", "基準"))
+    return out
+
+
+def build(seed: int = sc.SEED, with_atus: bool = True) -> eo.Overview:
+    """候補モデルの一覧表（eo.build_overview に CANDIDATE_METHODS を渡す）"""
+    return eo.build_overview(seed, with_atus, methods=ge.CANDIDATE_METHODS)
+
+
+def show_table(ov: eo.Overview, category: str) -> pd.DataFrame:
+    """1 つの分類の 行 指標 × 列 手法 の表（列は CANDIDATE_METHODS の順）"""
+    return eo.wide(ov.table, category, methods=ov.methods)
+
+
+# ------------------------------------------------------------
+# 図 1：指標ごとのパネル（行 = 手法）
+# ------------------------------------------------------------
+def _draw_rows(ax: Axes, values: eop.Values, key: str, log: bool, baseline: float | None) -> tuple[bool, bool]:
+    """1 つの指標のパネル。行ごとに Pre（白抜き）→ Fine（塗り）の矢印、SA はひし形
+
+    Returns:
+        (ATUS の破線を引いたか, 基準の点線を引いたか)
+    """
+    rr = rows()
+    for i, (_, pre, fine, fam) in enumerate(rr):
+        c = FAMILY_COLORS[fam]
+        if pre == "sa":
+            ax.scatter([values.get(("sa", key), math.nan)], [i], s=40, marker="D", color=c,
+                       edgecolors="white", linewidths=1.2, zorder=3)
+            continue
+        x0, x1 = values.get((pre, key), math.nan), values.get((fine, key), math.nan)
+        if not (math.isnan(x0) or math.isnan(x1)) and x0 != x1:
+            ax.annotate("", xy=(x1, i), xytext=(x0, i),
+                        arrowprops={"arrowstyle": "-|>", "color": c, "lw": 1.0, "shrinkA": 3, "shrinkB": 3})
+        ax.scatter([x0], [i], s=36, facecolors="white", edgecolors=c, linewidths=1.5, zorder=3)
+        ax.scatter([x1], [i], s=36, color=c, edgecolors="white", linewidths=1.0, zorder=4)
+    atus = values.get((eo.ATUS_KEY, key), math.nan)
+    has_atus = not math.isnan(atus)
+    if has_atus:
+        ax.axvline(atus, color=ATUS_COLOR, ls="--", lw=1.0, zorder=1)
+    has_base = baseline is not None
+    if baseline is not None:
+        ax.axvline(baseline, color=BASE_COLOR, ls=":", lw=1.0, zorder=1)
+    if log:
+        ax.set_xscale("log")
+    ax.set_ylim(len(rr) - 0.5, -0.5)
+    ax.grid(axis="x", color="#ececec", lw=0.6)
+    ax.tick_params(axis="both", labelsize=7, colors=INK)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    return has_atus, has_base
+
+
+def candidate_panels(table: pd.DataFrame, keys: list[str], title: str, ncols: int = 3,
+                     log_keys: tuple[str, ...] = (), wrap: int = 22) -> Figure:
+    """指標 1 つ = パネル 1 枚で、候補モデル（行）の値を並べる。値が全手法で同じ指標・値の無い指標は描かない
+
+    Args:
+        table: build(seed).table
+        keys: 並べる指標の key（eo.METRICS の key）
+        title: 図のタイトル
+        ncols: 1 行のパネルの数
+        log_keys: 横軸を対数にする指標
+        wrap: パネルの見出しを折り返す文字数
+
+    Returns:
+        Figure
+    """
+    values = eop._value_lookup(table)
+    rr = rows()
+    method_keys = {k for _, pre, fine, _ in rr for k in (pre, fine)}
+    shown = [k for k in keys
+             if len({round(v, 12) for mk in method_keys if not math.isnan(v := values.get((mk, k), math.nan))}) > 1]
+    nrows = max(1, math.ceil(len(shown) / ncols))
+    height = 0.2 * len(rr) + 0.9
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.6 * ncols + 2.2, height * nrows + 0.8), layout="constrained",
+                             squeeze=False, sharey=True)
+    has_atus = has_base = False
+    for ax, key in zip(axes.flat, shown, strict=False):
+        a, b = _draw_rows(ax, values, key, log=key in log_keys, baseline=eop._default_baseline(key))
+        has_atus, has_base = has_atus or a, has_base or b
+        ax.set_title(textwrap.fill(eo.metric_by_key(key).label, wrap), fontsize=8.5, loc="left")
+    for ax in list(axes.flat)[len(shown):]:
+        ax.set_visible(False)
+    for row_axes in axes:
+        row_axes[0].set_yticks(range(len(rr)), [r[0] for r in rr], fontsize=7.5)
+    handles: list[Line2D] = [
+        Line2D([], [], marker="o", ls="", markerfacecolor="white", markeredgecolor=INK, markersize=6,
+               markeredgewidth=1.5, label="Pre-trained"),
+        Line2D([], [], marker="o", ls="", color=INK, markersize=6, label="Fine-tuned"),
+        *[Line2D([], [], marker="s", ls="", color=c, markersize=6, label=f) for f, c in FAMILY_COLORS.items()],
+    ]
+    if has_atus:
+        handles.append(Line2D([], [], color=ATUS_COLOR, ls="--", lw=1.0, label="ATUS 平日（目盛り）"))
+    if has_base:
+        handles.append(Line2D([], [], color=BASE_COLOR, ls=":", lw=1.0, label="基準（0 または 1）"))
+    fig.legend(handles=handles, loc="outside lower center", ncol=min(len(handles), 5), frameon=False, fontsize=8.5)
+    fig.suptitle(title, fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 図 2：P07 の γ ごとの値
+# ------------------------------------------------------------
+def _p07_keys(mode: str) -> list[tuple[float, str]]:
+    """敵対的損失 mode の (γ, Fine の method key)。γ = 0 は同じ始め方の none"""
+    zero = "advft_pf_none_fine" if mode == "pf" else "advft_gan_none_fine"
+    arm = {"adv": "advft_gan_adv", "fm": "advft_gan_fm", "pf": "advft_pf_pf"}[mode]
+    return [(0.0, zero), *[(g, f"{arm}_gam{g:g}_fine") for g in GAMMAS]]
+
+
+def gamma_table(table: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    """P07 の γ ごとの値（列 敵対的損失・γ・指標・値。γ = 0 は同じ始め方の none の Fine-tuned）
+
+    Args:
+        table: build(seed).table
+        keys: 指標の key
+
+    Returns:
+        縦持ちの DataFrame
+    """
+    values = eop._value_lookup(table)
+    out = [{"敵対的損失": mode, "γ": g, "指標": key, "値": values.get((mk, key), math.nan)}
+           for mode in MODE_COLORS for g, mk in _p07_keys(mode) for key in keys]
+    return pd.DataFrame(out)
+
+
+def gamma_curves(table: pd.DataFrame, keys: list[str], title: str, ncols: int = 3, wrap: int = 24) -> Figure:
+    """指標 1 つ = パネル 1 枚で、P07 の 3 つの敵対的損失の値を γ に沿って描く
+
+    Note:
+        横軸は γ = 0・0.001・0.01・0.1・1 を等間隔に置く（0 以外は対数で等間隔なのと同じ）。
+        破線は LSTM の Fine-tuned、点線は ATUS 平日（目盛り、値のある指標だけ）
+
+    Args:
+        table: build(seed).table
+        keys: 指標の key
+        title: 図のタイトル
+        ncols: 1 行のパネルの数
+        wrap: パネルの見出しを折り返す文字数
+
+    Returns:
+        Figure
+    """
+    values = eop._value_lookup(table)
+    nrows = max(1, math.ceil(len(keys) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 2.5 * nrows + 0.8), layout="constrained",
+                             squeeze=False)
+    xs = np.arange(len(GAMMAS) + 1)
+    for ax, key in zip(axes.flat, keys, strict=False):
+        for mode, color in MODE_COLORS.items():
+            ys = [values.get((mk, key), math.nan) for _, mk in _p07_keys(mode)]
+            ax.plot(xs, ys, color=color, lw=2.0, marker="o", markersize=5, markeredgecolor="white", label=mode)
+        lstm = values.get(("lstm_fine", key), math.nan)
+        if not math.isnan(lstm):
+            ax.axhline(lstm, color="#191919", ls="--", lw=1.0)
+        atus = values.get((eo.ATUS_KEY, key), math.nan)
+        if not math.isnan(atus):
+            ax.axhline(atus, color=ATUS_COLOR, ls=":", lw=1.0)
+        ax.set_xticks(xs, ["0", *[f"{g:g}" for g in GAMMAS]], fontsize=7.5)
+        ax.set_xlabel("γ", fontsize=8, color=INK)
+        ax.tick_params(axis="y", labelsize=7.5, colors=INK)
+        ax.grid(axis="y", color="#ececec", lw=0.6)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.set_title(textwrap.fill(eo.metric_by_key(key).label, wrap), fontsize=8.5, loc="left")
+    for ax in list(axes.flat)[len(keys):]:
+        ax.set_visible(False)
+    handles = [Line2D([], [], color=c, lw=2.0, marker="o", label=MODE_LABELS[m]) for m, c in MODE_COLORS.items()]
+    handles += [Line2D([], [], color="#191919", ls="--", lw=1.0, label="LSTM Fine-tuned"),
+                Line2D([], [], color=ATUS_COLOR, ls=":", lw=1.0, label="ATUS 平日（目盛り）")]
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
+    fig.suptitle(title, fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 図 3：P07 の学習の記録（勾配の向きと大きさ）
+# ------------------------------------------------------------
+def history_path(arm: str, seed: int = sc.SEED) -> Path:
+    """P07 の Arm の history.csv（stage2_common.run_dir と同じ名前。SQUID から写した場所）"""
+    a = mp.arm_of(arm)
+    model = mp.adapter_name(arm)
+    start, _ = aa.CONFIGS[model]
+    stem = f"{sc.STEM_HEAD}_{model}{aa.stage1_tag_of(start)}{a.settings.variant_tag(a.train_device)}_seed{seed}_all"
+    return sc.CKPT_ROOT / stem / "history.csv"
+
+
+def load_histories(seed: int = sc.SEED) -> tuple[dict[str, pd.DataFrame], list[str]]:
+    """P07 の Arm（γ = 0 の none を含む）の 1 step ごとの記録を読む
+
+    Returns:
+        (Arm のキー → 記録, 無くて飛ばした Arm のキー)
+    """
+    out: dict[str, pd.DataFrame] = {}
+    missing: list[str] = []
+    for arm in mp.CANDIDATE_ARMS:
+        if not arm.startswith("advft_"):
+            continue
+        path = history_path(arm, seed)
+        if path.exists():
+            out[arm] = pd.read_csv(path)
+        else:
+            missing.append(arm)
+    return out, missing
+
+
+HISTORY_ROWS: tuple[tuple[str, str, bool], ...] = (
+    ("cos_agg_adv", "cos(g_agg, γ·g_adv)", False),
+    ("cos_agg_pre", "cos(g_agg, λ·g_pre)", False),
+    ("adv_ratio", "‖γ·g_adv‖ ÷ ‖g_agg‖", True),
+    ("rate_mse", "学習中のバッチの rate_mse", True),
+)
+
+
+def gradient_panels(histories: dict[str, pd.DataFrame], window: int = 25) -> Figure:
+    """P07 の学習の記録。行 = 量（HISTORY_ROWS）、列 = 敵対的損失、線 = γ（薄い青 → 濃い青）
+
+    Note:
+        1 step ごとの値は揺れが大きいので、直前 window step の移動平均を描く。
+        rate_mse の行だけ、γ = 0（none）を灰色の線で重ねる
+
+    Args:
+        histories: load_histories の 1 つ目の戻り値
+        window: 移動平均の幅（step）
+
+    Returns:
+        Figure
+    """
+    fig, axes = plt.subplots(len(HISTORY_ROWS), len(MODE_COLORS), figsize=(11, 2.3 * len(HISTORY_ROWS) + 0.8),
+                             layout="constrained", squeeze=False, sharex=True, sharey="row")
+    zero_of = {"adv": "advft_gan_none", "fm": "advft_gan_none", "pf": "advft_pf_none"}
+    arm_of = {"adv": "advft_gan_adv", "fm": "advft_gan_fm", "pf": "advft_pf_pf"}
+    for j, mode in enumerate(MODE_COLORS):
+        for i, (col, label, log) in enumerate(HISTORY_ROWS):
+            ax = axes[i, j]
+            if col == "rate_mse" and zero_of[mode] in histories:
+                h = histories[zero_of[mode]]
+                ax.plot(h["step"], h[col].rolling(window, min_periods=1).mean(), color=ATUS_COLOR, lw=1.5)
+            for g, color in zip(GAMMAS, GAMMA_COLORS, strict=True):
+                h = histories.get(f"{arm_of[mode]}_gam{g:g}")
+                if h is None or col not in h:
+                    continue
+                ax.plot(h["step"], h[col].rolling(window, min_periods=1).mean(), color=color, lw=1.5)
+            if not log:
+                ax.axhline(0.0, color=BASE_COLOR, ls=":", lw=1.0)
+            else:
+                ax.set_yscale("log")
+                ax.yaxis.set_minor_formatter(NullFormatter())
+            ax.tick_params(labelsize=7.5, colors=INK)
+            ax.grid(color="#ececec", lw=0.6)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            if j == 0:
+                ax.set_ylabel(label, fontsize=8)
+            if i == 0:
+                ax.set_title(MODE_LABELS[mode], fontsize=9, loc="left")
+            if i == len(HISTORY_ROWS) - 1:
+                ax.set_xlabel("step", fontsize=8, color=INK)
+    handles = [Line2D([], [], color=c, lw=1.5, label=f"γ={g:g}") for g, c in zip(GAMMAS, GAMMA_COLORS, strict=True)]
+    handles.append(Line2D([], [], color=ATUS_COLOR, lw=1.5, label="γ=0（rate_mse の行だけ）"))
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
+    fig.suptitle(f"P07 の学習の記録（直前 {window} step の移動平均）", fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 図 4：P06 の種の幅
+# ------------------------------------------------------------
+# 採点 CSV の名前の Stage 1 の印（adapter.stage1_tag と同じ。ckpt を読まずに CSV を引くため書いておく）
+SEED_TAGS: dict[str, str] = {"lstm": "_time_learned_h64_wd0.01", "gru_minimal": "_time_learned_h64_wd0.01",
+                             "attn_lstm": "_additive_h64_wd0.01", "attn_gru": "_additive_h64_wd0.01"}
+SEED_LABELS: dict[str, str] = {"lstm": "LSTM", "gru_minimal": "GRU", "attn_lstm": "P06 Attn-LSTM additive",
+                               "attn_gru": "P06 Attn-GRU additive"}
+
+
+def seed_csv(name: str, seed: int, stage: str) -> Path:
+    """種ごとの採点 CSV（stage は pre / fine。Fine は既定の設定 _lam0.01_cpu）"""
+    variant = "" if stage == "pre" else sc.Stage2Settings().variant_tag("cpu")
+    return sc.OUT_DIR / f"{sc.STEM_HEAD}_{name}{SEED_TAGS[name]}{variant}_seed{seed}_{mp.run_name(stage)}.csv"
+
+
+def seed_spread(names: tuple[str, ...] = tuple(SEED_TAGS), seeds: tuple[int, ...] = (42, 43, 44, 45, 46)
+                ) -> tuple[pd.DataFrame, list[str]]:
+    """種ごとの採点 CSV の指標（source = csv と derived）を縦持ちで集める
+
+    Returns:
+        (列 model・seed・stage・metric・value の DataFrame, 無かった CSV の名前)
+    """
+    rows_: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for name in names:
+        for seed in seeds:
+            for stage in mp.STAGES:
+                path = seed_csv(name, seed, stage)
+                if not path.exists():
+                    missing.append(path.name)
+                    continue
+                vals = eo.csv_values(eo.load_scores(path))
+                vals |= eo.derived_values(vals)
+                rows_ += [{"model": name, "seed": seed, "stage": stage, "metric": k, "value": v}
+                          for k, v in vals.items()]
+    return pd.DataFrame(rows_), missing
+
+
+def seed_summary(spread: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    """モデル × 段 × 指標の、種の平均・最小・最大・本数"""
+    sub = spread.loc[spread["metric"].isin(keys)]
+    out = sub.groupby(["metric", "stage", "model"])["value"].agg(["mean", "min", "max", "count"]).reset_index()
+    out["metric"] = pd.Categorical(out["metric"], categories=keys, ordered=True)
+    out["model"] = pd.Categorical(out["model"], categories=list(SEED_LABELS), ordered=True)
+    return out.sort_values(["metric", "stage", "model"]).reset_index(drop=True)
+
+
+def seed_panels(spread: pd.DataFrame, keys: list[str], title: str, ncols: int = 3, wrap: int = 22) -> Figure:
+    """指標 1 つ = パネル 1 枚。行 = モデル × 段、点 = 種、縦棒 = 種の平均
+
+    Args:
+        spread: seed_spread の 1 つ目の戻り値
+        keys: 指標の key
+        title: 図のタイトル
+        ncols: 1 行のパネルの数
+        wrap: パネルの見出しを折り返す文字数
+
+    Returns:
+        Figure
+    """
+    combos = [(m, s) for s in mp.STAGES for m in SEED_LABELS]
+    nrows = max(1, math.ceil(len(keys) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols + 2.0, 2.6 * nrows + 0.8), layout="constrained",
+                             squeeze=False, sharey=True)
+    for ax, key in zip(axes.flat, keys, strict=False):
+        for i, (model, stage) in enumerate(combos):
+            v = spread.loc[(spread["model"] == model) & (spread["stage"] == stage) & (spread["metric"] == key),
+                           "value"].to_numpy(dtype=np.float64)
+            if len(v) == 0:
+                continue
+            color = FAMILY_COLORS[family_of(model)]
+            face = "white" if stage == "pre" else color
+            ax.scatter(v, np.full(len(v), i), s=30, facecolors=face, edgecolors=color, linewidths=1.3, zorder=3)
+            ax.plot([v.mean()] * 2, [i - 0.3, i + 0.3], color=color, lw=2.0, zorder=2)
+        ax.set_ylim(len(combos) - 0.5, -0.5)
+        ax.grid(axis="x", color="#ececec", lw=0.6)
+        ax.tick_params(labelsize=7.5, colors=INK)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.set_title(textwrap.fill(eo.metric_by_key(key).label, wrap), fontsize=8.5, loc="left")
+    for ax in list(axes.flat)[len(keys):]:
+        ax.set_visible(False)
+    labels = [f"{SEED_LABELS[m]} {ge.STAGE_LABELS[s]}" for m, s in combos]
+    for row_axes in axes:
+        row_axes[0].set_yticks(range(len(combos)), labels, fontsize=7.5)
+    handles = [Line2D([], [], marker="o", ls="", markerfacecolor="white", markeredgecolor=INK, markersize=6,
+                      label="Pre-trained（種ごと）"),
+               Line2D([], [], marker="o", ls="", color=INK, markersize=6, label="Fine-tuned（種ごと）"),
+               Line2D([], [], color=INK, lw=2.0, label="種の平均")]
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
+    fig.suptitle(title, fontsize=12)
+    return fig

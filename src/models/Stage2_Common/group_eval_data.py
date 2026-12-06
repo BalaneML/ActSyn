@@ -60,7 +60,7 @@ class Method:
     Attributes:
         key: 短い名前（例: lstm_fine）
         label: 図と表に出す名前（例: LSTM Fine-tuned）
-        model: make_eval_pools.ARMS のキー。SA は "sa"
+        model: make_eval_pools.ARMS か CANDIDATE_ARMS のキー。SA は "sa"
         stage: "pre" / "fine" / "sa"
     """
     key: str
@@ -77,6 +77,35 @@ METHODS: list[Method] = [
     Method("sa", "SA", "sa", "sa"),
 ]
 
+# 候補モデル P01〜P07 の比較（eval_candidates.ipynb）。LSTM・GRU・SA を同じ表に並べる。Arm のキー → 図と表の名前
+CANDIDATE_LABELS: dict[str, str] = {
+    "lstm": "LSTM", "gru_minimal": "GRU",
+    "rcgan_ch64": "P01 RCGAN", "advft_gan_none": "P02 C-RNN-GAN（= P07 B）",
+    "timegan": "P03 TimeGAN", "timegan_sup": "P03 TimeGAN（教師あり）",
+    "attn_lstm": "P06 Attn-LSTM additive", "attn_gru": "P06 Attn-GRU additive",
+    "attn_lstm_dot": "P06 Attn-LSTM dot", "attn_gru_dot": "P06 Attn-GRU dot",
+    "attn_lstm_multihead": "P06 Attn-LSTM multihead", "attn_gru_multihead": "P06 Attn-GRU multihead",
+    "advft_lstm_none": "P07 A LSTM 写し",
+    **{k: f"P07 C adv γ={k.rsplit('gam', 1)[1]}" for k in mp.CANDIDATE_ARMS if k.startswith("advft_gan_adv_gam")},
+    **{k: f"P07 §3-C fm γ={k.rsplit('gam', 1)[1]}" for k in mp.CANDIDATE_ARMS if k.startswith("advft_gan_fm_gam")},
+    "advft_pf_none": "P07 D pf γ=0",
+    **{k: f"P07 D pf γ={k.rsplit('gam', 1)[1]}" for k in mp.CANDIDATE_ARMS if k.startswith("advft_pf_pf_gam")},
+}
+
+
+def _candidate_methods() -> list[Method]:
+    """CANDIDATE_LABELS の順に、各 Arm の段（stages）の Method を作る。SA は LSTM・GRU の後"""
+    out: list[Method] = []
+    for key, label in CANDIDATE_LABELS.items():
+        for s in mp.arm_of(key).stages:
+            out.append(Method(f"{key}_{s}", f"{label} {STAGE_LABELS[s]}", key, s))
+        if key == "gru_minimal":
+            out.append(Method("sa", "SA", "sa", "sa"))
+    return out
+
+
+CANDIDATE_METHODS: list[Method] = _candidate_methods()
+
 
 def method_pool_path(method: Method, seed: int = sc.SEED) -> Path:
     """手法のプールのパス（Pre/Fine は make_eval_pools の保存先）
@@ -87,20 +116,28 @@ def method_pool_path(method: Method, seed: int = sc.SEED) -> Path:
     """
     if method.stage == "sa":
         return SA_POOL
-    adapter = sc.load_adapter(method.model, seed, "cpu")
+    adapter = sc.load_adapter(mp.adapter_name(method.model), seed, "cpu")
     return mp.pool_path(mp.arm_stem(adapter, method.model, method.stage, seed))
 
 
-def load_pools(seed: int = sc.SEED) -> tuple[dict[str, IntArr], list[str]]:
+def load_pools(seed: int = sc.SEED, methods: list[Method] | None = None) -> tuple[dict[str, IntArr], list[str]]:
     """全手法のプールを読む
+
+    Args:
+        seed: 種
+        methods: 読む手法。None なら METHODS（11 手法）
 
     Returns:
         (key → pool (28, M, 96) int64, 無くて飛ばした手法の key の list)
     """
     pools: dict[str, IntArr] = {}
     missing: list[str] = []
-    for m in METHODS:
-        path = method_pool_path(m, seed)
+    for m in METHODS if methods is None else methods:
+        try:
+            path = method_pool_path(m, seed)
+        except FileNotFoundError:                # Pre-trained の ckpt が手元に無い（まだ写していない候補モデルなど）
+            missing.append(m.key)
+            continue
         if not path.exists():
             missing.append(m.key)
             continue

@@ -96,6 +96,16 @@ def stage1_ckpt(start: Start, seed: int) -> Path | None:
     return None
 
 
+def stage1_tag_of(start: Start) -> str:
+    """始め方の構成の印（保存名に入る。lstm は _zs16_h64、gan は _dh64x2_zs16_h64、pf は _pfdh64x2_zs16_h64）"""
+    gen_tag = f"_zs{cg.GEN_CFG.z_step_dim}_h{cg.GEN_CFG.hidden}"
+    if start == "gan":
+        return f"{cg.CRNNGANConfig().tag()}{gen_tag}"
+    if start == "pf":
+        return f"_pf{am.PFConfig().tag().lstrip('_')}{gen_tag}"
+    return gen_tag
+
+
 class AdversarialFTAdapter(s2c.Stage2Adapter):
     """P07 の Stage2Adapter（6 つの登録名で共通）
 
@@ -149,13 +159,8 @@ class AdversarialFTAdapter(s2c.Stage2Adapter):
             self.disc.requires_grad_(False)
 
     def stage1_tag(self) -> str:
-        """始め方の構成の印（lstm は _zs16_h64、gan は _dh64x2_zs16_h64、pf は _pfdh64x2_zs16_h64）"""
-        gen_tag = f"_zs{cg.GEN_CFG.z_step_dim}_h{cg.GEN_CFG.hidden}"
-        if self.start == "gan":
-            return f"{cg.CRNNGANConfig().tag()}{gen_tag}"
-        if self.start == "pf":
-            return f"_pf{am.PFConfig().tag().lstrip('_')}{gen_tag}"
-        return gen_tag
+        """始め方の構成の印（stage1_tag_of）"""
+        return stage1_tag_of(self.start)
 
     def sample_relaxed(self, cond_idx: torch.Tensor, generator: torch.Generator, tau: float) -> torch.Tensor:
         """96 スロットを順に引く（前向きは硬い one-hot、後ろ向きは Gumbel-softmax の微分）, (B, 12, 96)"""

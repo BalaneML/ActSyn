@@ -419,7 +419,7 @@ def score_csv_path(method: Any, seed: int = sc.SEED) -> Path:
     if method.stage == "sa":
         sa_stem = ge.SA_POOL.name.removesuffix("_pool.npz")
         return sc.OUT_DIR / f"{sc.STEM_HEAD}_{sa_stem}_sa.csv"
-    adapter = sc.load_adapter(method.model, seed, "cpu")
+    adapter = sc.load_adapter(mp.adapter_name(method.model), seed, "cpu")
     return sc.OUT_DIR / f"{mp.arm_stem(adapter, method.model, method.stage, seed)}.csv"
 
 
@@ -1117,23 +1117,28 @@ class Overview:
         table: 縦持ちの一覧表。列 method_key・method・category・metric・label・value
         checks: 手法ごとの出どころ。列 method・score_csv・pool・n_per_group・csv_vs_pool_max_diff
         missing: プールか採点 CSV が無くて飛ばした手法の key
+        methods: 並べた手法（列の順もこれで決める）
     """
     table: pd.DataFrame
     checks: pd.DataFrame
     missing: list[str]
+    methods: list[Any] = dataclasses.field(default_factory=lambda: list(ge.METHODS))
 
 
-def build_overview(seed: int = sc.SEED, with_atus: bool = True) -> Overview:
-    """11 手法（と ATUS の目盛り）の一覧表を作る
+def build_overview(seed: int = sc.SEED, with_atus: bool = True, methods: list[Any] | None = None) -> Overview:
+    """手法（既定は 11 手法）と ATUS の目盛りの一覧表を作る
 
     Args:
         seed: 種
         with_atus: False なら ATUS の目盛りを計算しない（テスト用に速くする）
+        methods: 並べる手法（group_eval_data.Method の list）。None なら ge.METHODS。
+            候補モデルの比較は ge.CANDIDATE_METHODS
 
     Returns:
         Overview
     """
-    pools, missing = ge.load_pools(seed)                 # Pre/Fine は ckpt の SHA-256 を照合して読む
+    methods = list(ge.METHODS) if methods is None else list(methods)
+    pools, missing = ge.load_pools(seed, methods)        # Pre/Fine は ckpt の SHA-256 を照合して読む
     refs = ge.load_refs()
     tgt = sc.st.load_stula_targets()
     pop = np.asarray(refs["pop"], dtype=np.float64)
@@ -1142,7 +1147,7 @@ def build_overview(seed: int = sc.SEED, with_atus: bool = True) -> Overview:
     g3_keys = [s.key for s in METRICS if s.source == "g3"]
     values: dict[str, dict[str, float]] = {}
     checks: list[dict[str, Any]] = []
-    for method in ge.METHODS:
+    for method in methods:
         if method.key not in pools:
             continue
         csv = score_csv_path(method, seed)
@@ -1161,27 +1166,30 @@ def build_overview(seed: int = sc.SEED, with_atus: bool = True) -> Overview:
     if with_atus:
         values[ATUS_KEY] = atus_reference(pop)
 
-    labels = {m.key: m.label for m in ge.METHODS} | {ATUS_KEY: ATUS_LABEL}
+    labels = {m.key: m.label for m in methods} | {ATUS_KEY: ATUS_LABEL}
     rows = [{"method_key": mk, "method": labels[mk], "category": s.category, "metric": s.key, "label": s.label,
              "value": vals[s.key]} for mk, vals in values.items() for s in METRICS]
-    return Overview(pd.DataFrame(rows), pd.DataFrame(checks), missing)
+    return Overview(pd.DataFrame(rows), pd.DataFrame(checks), missing, methods)
 
 
-def method_order(table: pd.DataFrame) -> list[str]:
-    """表の列の順（METHODS の順、最後に ATUS）"""
+def method_order(table: pd.DataFrame, methods: list[Any] | None = None) -> list[str]:
+    """表の列の順（methods の順、最後に ATUS）。methods が None なら ge.METHODS"""
+    methods = list(ge.METHODS) if methods is None else methods
     present = set(table["method_key"])
-    keys = [m.key for m in ge.METHODS if m.key in present] + ([ATUS_KEY] if ATUS_KEY in present else [])
-    labels = {m.key: m.label for m in ge.METHODS} | {ATUS_KEY: ATUS_LABEL}
+    keys = [m.key for m in methods if m.key in present] + ([ATUS_KEY] if ATUS_KEY in present else [])
+    labels = {m.key: m.label for m in methods} | {ATUS_KEY: ATUS_LABEL}
     return [labels[k] for k in keys]
 
 
-def wide(table: pd.DataFrame, category: str, drop_empty_atus: bool = True) -> pd.DataFrame:
+def wide(table: pd.DataFrame, category: str, drop_empty_atus: bool = True,
+         methods: list[Any] | None = None) -> pd.DataFrame:
     """1 つの分類の指標を、行 指標 × 列 手法 の表にする
 
     Args:
         table: Overview.table
         category: CATEGORIES のどれか
         drop_empty_atus: True なら、ATUS の値がすべて NaN のときに ATUS の列を落とす
+        methods: 列の順を決める手法の list。None なら ge.METHODS（候補モデルでは Overview.methods を渡す）
 
     Returns:
         行 指標の label（METRICS の順）× 列 手法の label の DataFrame
@@ -1189,7 +1197,7 @@ def wide(table: pd.DataFrame, category: str, drop_empty_atus: bool = True) -> pd
     sub = table.loc[table["category"] == category]
     piv = sub.pivot(index="label", columns="method", values="value")
     order = [s.label for s in METRICS if s.category == category]
-    piv = piv.reindex(index=order, columns=method_order(table))
+    piv = piv.reindex(index=order, columns=method_order(table, methods))
     if drop_empty_atus and ATUS_LABEL in piv.columns and bool(piv[ATUS_LABEL].isna().all()):
         piv = piv.drop(columns=ATUS_LABEL)
     piv.columns.name = None
@@ -1225,12 +1233,15 @@ def change_direction(pre: float, fine: float, direction: str) -> str:
     return "良い向き" if gain > 0 else "悪い向き"
 
 
-def pre_fine_change(table: pd.DataFrame, categories: tuple[str, ...] = CATEGORIES) -> pd.DataFrame:
+def pre_fine_change(table: pd.DataFrame, categories: tuple[str, ...] = CATEGORIES,
+                    model_labels: dict[str, str] | None = None) -> pd.DataFrame:
     """モデルごとの Pre-trained → Fine-tuned の変化
 
     Args:
         table: Overview.table
         categories: 対象の分類
+        model_labels: Arm のキー → モデルの名前。None なら mp.ARMS と ge.MODEL_LABELS。
+            Pre と Fine の両方がそろうモデルだけが行になる（候補モデルでは ge.CANDIDATE_LABELS）
 
     Returns:
         列 分類・指標・モデル・Pre-trained・Fine-tuned・Fine − Pre・向き の DataFrame
@@ -1238,29 +1249,35 @@ def pre_fine_change(table: pd.DataFrame, categories: tuple[str, ...] = CATEGORIE
     val: dict[tuple[str, str], float] = {
         (str(mk), str(mt)): float(v)
         for mk, mt, v in zip(table["method_key"], table["metric"], table["value"], strict=True)}
+    labels = {m: ge.MODEL_LABELS[m] for m in mp.ARMS} if model_labels is None else model_labels
     rows = []
     for spec in METRICS:
         if spec.category not in categories:
             continue
-        for model in mp.ARMS:
+        for model, model_label in labels.items():
             pre_key, fine_key = (f"{model}_pre", spec.key), (f"{model}_fine", spec.key)
             if pre_key not in val or fine_key not in val:
                 continue
             pre, fine = val[pre_key], val[fine_key]
-            rows.append({"分類": spec.category, "指標": spec.label, "モデル": ge.MODEL_LABELS[model],
+            rows.append({"分類": spec.category, "指標": spec.label, "モデル": model_label,
                          "Pre-trained": pre, "Fine-tuned": fine, "Fine − Pre": fine - pre,
                          "向き": change_direction(pre, fine, spec.direction)})
     return pd.DataFrame(rows)
 
 
-def save(overview: Overview, seed: int = sc.SEED) -> tuple[Path, Path]:
+def save(overview: Overview, seed: int = sc.SEED, name: str = "eval_overview") -> tuple[Path, Path]:
     """一覧表と指標の一覧を CSV に書く
+
+    Args:
+        overview: build_overview の戻り値
+        seed: 種
+        name: 一覧表のファイル名の頭（候補モデルの比較は eval_candidates）
 
     Returns:
         (一覧表のパス, 指標の一覧のパス)
     """
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    table_path = OUT_DIR / f"eval_overview_seed{seed}.csv"
+    table_path = OUT_DIR / f"{name}_seed{seed}.csv"
     catalog_path = OUT_DIR / "metric_catalog.csv"
     overview.table.to_csv(table_path, index=False)
     metric_catalog().to_csv(catalog_path, index=False)

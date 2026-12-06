@@ -31,7 +31,8 @@ flowchart TD
     .venv/bin/python src/models/Stage2_Common/make_eval_pools.py --model ddpm_minimal --stage both --device cuda
 
     フラグ:
-        --model M      ARMS のキー、または all_cpu（LSTM・VAE・GAN・GRU をまとめて）
+        --model M      ARMS か CANDIDATE_ARMS のキー、または all_cpu（LSTM・VAE・GAN・GRU をまとめて）・
+                       candidates（CANDIDATE_ARMS をまとめて。各 Arm の stages だけ作る）
         --stage S      pre（Pre-trained）/ fine（Fine-tuned）/ both
         --seed S       種（既定 42）
         --device D     生成の計算場所。★保存済みの率と完全一致させるには、元の採点と同じ計算場所にする
@@ -77,9 +78,14 @@ class Arm:
     Attributes:
         settings: Stage 2 の設定（保存名の変種の印をここから作る）
         train_device: Stage 2 を学習した計算場所（保存名に入っている）
+        model: 共通 Stage 2 の登録名（sc.MODEL_ADAPTERS のキー）。空ならこの Arm のキーと同じ。
+            同じ登録名を γ だけ変えて回した P07 の Arm を、別のキーで並べるために使う
+        stages: プールを作る段。Pre-trained が別の Arm と同じもの（P07 の γ の Arm など）は ("fine",)
     """
     settings: sc.Stage2Settings
     train_device: str
+    model: str = ""
+    stages: tuple[str, ...] = ("pre", "fine")
 
 
 # 比べる 4 モデル（2026-11-01 時点の共通 Stage 2 の採用版）。GAN は最終 epoch から始めたもの、
@@ -94,6 +100,44 @@ ARMS: dict[str, Arm] = {
     "gru_minimal": Arm(sc.Stage2Settings(), "cpu"),
 }
 CPU_MODELS: tuple[str, ...] = ("lstm", "vae_minimal", "gan_minimal_final", "gru_minimal")
+
+# 候補モデル P01〜P07 の比較（2026-12-06 のユーザー決定：LSTM・GRU・SA と並べて eval_overview と同じ評価をする）。
+# 種 42。比べる相手の LSTM・GRU は ARMS のもの。P04 は Stage 2 が未決なので、決まったら足す
+_P07_GAMMAS: tuple[float, ...] = (0.001, 0.01, 0.1, 1.0)
+CANDIDATE_ARMS: dict[str, Arm] = {
+    "rcgan_ch64": Arm(sc.Stage2Settings(), "cpu"),                          # P01 RCGAN（critic の幅 64）
+    "advft_gan_none": Arm(sc.Stage2Settings(), "cpu"),                      # P02 C-RNN-GAN ＋ 今の Stage 2（= P07 の B）
+    "timegan": Arm(sc.Stage2Settings(), "cpu"),                             # P03 TimeGAN（比較 D、教師ありの項なし）
+    "timegan_sup": Arm(sc.Stage2Settings(), "cpu", stages=("fine",)),       # P03 比較 E（Pre-trained は timegan と同じ）
+    **{name: Arm(sc.Stage2Settings(), "cpu")                                # P06 Attention RNN
+       for name in ("attn_lstm", "attn_gru", "attn_lstm_dot", "attn_gru_dot", "attn_lstm_multihead",
+                    "attn_gru_multihead")},
+    "advft_lstm_none": Arm(sc.Stage2Settings(), "cpu"),                     # P07 A（生成器の形をそろえた対照）
+    **{f"advft_gan_{mode}_gam{g:g}": Arm(sc.Stage2Settings(gamma=g), "cpu", model=f"advft_gan_{mode}",
+                                         stages=("fine",))
+       for mode in ("adv", "fm") for g in _P07_GAMMAS},                     # P07 C（adv）・§3-C（fm）
+    "advft_pf_none": Arm(sc.Stage2Settings(), "cpu"),                       # P07 D の γ = 0
+    **{f"advft_pf_pf_gam{g:g}": Arm(sc.Stage2Settings(gamma=g), "cpu", model="advft_pf_pf", stages=("fine",))
+       for g in _P07_GAMMAS},                                               # P07 D
+}
+
+
+def arm_of(name: str) -> Arm:
+    """ARMS か CANDIDATE_ARMS の Arm
+
+    Raises:
+        KeyError: どちらにも無いとき
+    """
+    if name in ARMS:
+        return ARMS[name]
+    if name in CANDIDATE_ARMS:
+        return CANDIDATE_ARMS[name]
+    raise KeyError(f"Arm が無い: {name}")
+
+
+def adapter_name(name: str) -> str:
+    """Arm のキー → 共通 Stage 2 の登録名（sc.load_adapter に渡す名前）"""
+    return arm_of(name).model or name
 
 
 def run_name(stage: str) -> str:
@@ -116,7 +160,7 @@ def run_name(stage: str) -> str:
 def arm_stem(adapter: sc.Stage2Adapter, name: str, stage: str, seed: int) -> str:
     """保存済みの *_rates.npz と同じ stem（例: stage2_common_lstm_time_learned_h64_wd0.01_lam0.01_cpu_seed42_all）"""
     run_ = run_name(stage)
-    arm = ARMS[name]
+    arm = arm_of(name)
     variant = "" if stage == "pre" else arm.settings.variant_tag(arm.train_device)
     return sc.stem(adapter, variant, seed, run_)
 
@@ -144,7 +188,7 @@ def stage2_ckpt_path(adapter: sc.Stage2Adapter, name: str, seed: int) -> Path:
     Raises:
         FileNotFoundError: ckpt が無いとき
     """
-    arm = ARMS[name]
+    arm = arm_of(name)
     run_dir = sc.run_dir(adapter, arm.settings.variant_tag(arm.train_device), seed, "all")
     path = run_dir / f"stage2_step{arm.settings.steps}.pt"
     if not path.exists():
@@ -221,7 +265,7 @@ def make_pool(name: str, stage: str, seed: int, device: str, overwrite: bool = F
     """1 つのモデル・1 つの段の評価のプールを作り、保存する
 
     Args:
-        name: ARMS のキー
+        name: ARMS か CANDIDATE_ARMS のキー
         stage: "pre" / "fine"
         seed: 種
         device: 生成の計算場所
@@ -230,7 +274,7 @@ def make_pool(name: str, stage: str, seed: int, device: str, overwrite: bool = F
     Returns:
         保存したプールのパス
     """
-    adapter = sc.load_adapter(name, seed, device)
+    adapter = sc.load_adapter(adapter_name(name), seed, device)
     stem_ = arm_stem(adapter, name, stage, seed)
     out = pool_path(stem_)
     if out.exists() and not overwrite and check_fresh(out):
@@ -270,7 +314,7 @@ def make_pool(name: str, stage: str, seed: int, device: str, overwrite: bool = F
 def build_parser() -> argparse.ArgumentParser:
     """CLI の引数の定義"""
     ap = argparse.ArgumentParser(description="共通 Stage 2 の評価のプール（個票）を作り直して保存する")
-    ap.add_argument("--model", choices=(*ARMS, "all_cpu"), required=True)
+    ap.add_argument("--model", choices=(*ARMS, *CANDIDATE_ARMS, "all_cpu", "candidates"), required=True)
     ap.add_argument("--stage", choices=(*STAGES, "both"), default="both")
     ap.add_argument("--seed", type=int, default=sc.SEED)
     ap.add_argument("--device", choices=sc.DEVICES, default="cpu")
@@ -289,11 +333,17 @@ def main() -> None:
         ap.error(f"--threads は 0 以上: {args.threads}")
     if args.threads > 0:
         torch.set_num_threads(args.threads)
-    models = CPU_MODELS if args.model == "all_cpu" else (args.model,)
+    if args.model == "all_cpu":
+        models: tuple[str, ...] = CPU_MODELS
+    elif args.model == "candidates":
+        models = tuple(CANDIDATE_ARMS)
+    else:
+        models = (args.model,)
     stages = STAGES if args.stage == "both" else (args.stage,)
     for name in models:
         for stage in stages:
-            make_pool(name, stage, args.seed, args.device, args.overwrite)
+            if stage in arm_of(name).stages:
+                make_pool(name, stage, args.seed, args.device, args.overwrite)
 
 
 if __name__ == "__main__":
