@@ -156,6 +156,8 @@ Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor]              # (cond_idx
 MODEL_ADAPTERS: dict[str, Path] = {
     "lstm": LSTM_DIR / "stage2_adapter.py",
     "gru_minimal": LSTM_DIR / "stage2_adapter.py",
+    # データ量の実験（2026-12-07）。lstm_data{arm} は arm のデータで学習した LSTM、リハーサルも同じ arm
+    **{f"lstm_data{arm}": LSTM_DIR / "stage2_adapter.py" for arm in ("frac25", "frac50", "years")},
     "vae_minimal": REPO_ROOT / "src" / "models" / "VAE_Minimal" / "stage2_adapter.py",
     "ddpm_minimal": REPO_ROOT / "src" / "models" / "DDPM_Minimal" / "stage2_adapter.py",
     # GAN は Stage 1 の 2 つの ckpt（最終 epoch・val 最良）を別の名前で登録する
@@ -271,6 +273,7 @@ class Stage2Adapter(ABC):
     name: str
     model: nn.Module
     uses_adversarial: bool = False       # True なら adversarial_loss を持ち、γ > 0 でだけ回せる（P07）
+    data_arm: str = "base"               # リハーサルに使う ATUS の学習データ（gm.load_split(data_arm)。データ量の実験）
 
     @abstractmethod
     def stage1_tag(self) -> str:
@@ -724,7 +727,7 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
     params = adapter.trainable_parameters()
     optimizer = torch.optim.AdamW(params, lr=settings.lr, weight_decay=settings.weight_decay)
 
-    train_part, val_part = gm.load_split()
+    train_part, val_part = gm.load_split(adapter.data_arm)
     stream = RehearsalStream(gm.make_loader(train_part, shuffle=True))
     val_loader = gm.make_loader(val_part, shuffle=False)
 

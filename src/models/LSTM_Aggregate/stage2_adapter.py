@@ -52,6 +52,23 @@ lm: Any = s2.lm
 
 IntArr = npt.NDArray[np.int64]
 NAMES: tuple[str, ...] = tuple(s2.CELLS)          # ("lstm", "gru_minimal")
+# データ量の実験（2026-12-07）: lstm_data{arm} は、arm のデータで学習した LSTM の Pre-trained から始め、
+# リハーサルにも同じ arm のデータを使う
+DATA_ARM_PREFIX = "lstm_data"
+DATA_ARM_NAMES: tuple[str, ...] = tuple(f"{DATA_ARM_PREFIX}{arm}" for arm in s2.lm.gm.da.DATA_ARMS if arm != "base")
+
+
+def split_name(name: str) -> tuple[str, str]:
+    """登録名をセルと学習データの arm に分ける（lstm_datafrac25 → ("lstm", "frac25")、lstm → ("lstm", "base")）
+
+    Raises:
+        ValueError: NAMES にも DATA_ARM_NAMES にも無いとき
+    """
+    if name in NAMES:
+        return name, "base"
+    if name in DATA_ARM_NAMES:
+        return "lstm", name[len(DATA_ARM_PREFIX):]
+    raise ValueError(f"name は {NAMES + DATA_ARM_NAMES} のどれか: {name}")
 BPTT = 0                                         # 履歴の勾配を切らない（96 スロットすべてを逆伝播する）
 
 
@@ -67,13 +84,14 @@ class RecurrentAdapter(s2c.Stage2Adapter):
     def __init__(self, name: str, model: Any, seed: int) -> None:
         """
         Args:
-            name: lstm / gru_minimal
+            name: lstm / gru_minimal / lstm_data{arm}
             model: Pre-trained のモデル
             seed: Pre-trained の種
         """
         self.name = name
         self.model = model
         self.seed = seed
+        self.cell, self.data_arm = split_name(name)
 
     def stage1_tag(self) -> str:
         """Pre-trained の構成の印（_time_learned_h64_wd0.01）"""
@@ -94,7 +112,8 @@ class RecurrentAdapter(s2c.Stage2Adapter):
 
     def config(self) -> dict[str, Any]:
         """ckpt の config に書く情報（Pre-trained の ckpt の名前と BPTT）"""
-        return {"stage1_ckpt": s2.stage1_ckpt(self.seed, self.name).name, "bptt": BPTT}
+        return {"stage1_ckpt": s2.stage1_ckpt(self.seed, self.cell, self.data_arm).name, "bptt": BPTT,
+                "data_arm": self.data_arm}
 
 
 def build(name: str, seed: int, device: str) -> RecurrentAdapter:
@@ -111,6 +130,5 @@ def build(name: str, seed: int, device: str) -> RecurrentAdapter:
     Raises:
         ValueError: name が NAMES に無いとき
     """
-    if name not in NAMES:
-        raise ValueError(f"name は {NAMES} のどれか: {name}")
-    return RecurrentAdapter(name, s2.load_pretrained(seed, name, device), seed)
+    cell, data_arm = split_name(name)
+    return RecurrentAdapter(name, s2.load_pretrained(seed, cell, device, data_arm), seed)

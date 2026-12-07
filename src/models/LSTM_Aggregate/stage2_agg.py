@@ -350,16 +350,25 @@ def stage1_tag() -> str:
     return lm.time_tag(STAGE1_TIME_ENC) + lm.size_tag(STAGE1_HIDDEN, STAGE1_NUM_LAYERS, STAGE1_WEIGHT_DECAY)
 
 
-def stage1_ckpt(seed: int, cell: str = CELL) -> Path:
+def stage1_ckpt(seed: int, cell: str = CELL, data_arm: str = "base") -> Path:
     """Pre-trained の ckpt のパス（例: lstm_aggregate_time_learned_h64_wd0.01_s43.pt、
-    gru_minimal_time_learned_h64_wd0.01.pt）"""
-    return CELLS[cell].ckpt_path(seed, time_enc=STAGE1_TIME_ENC, hidden=STAGE1_HIDDEN,
-                                 num_layers=STAGE1_NUM_LAYERS, weight_decay=STAGE1_WEIGHT_DECAY)
+    gru_minimal_time_learned_h64_wd0.01.pt、data_arm = frac25 なら lstm_aggregate_time_learned_h64_wd0.01_datafrac25.pt）
+
+    Note:
+        data_arm を受け取るのは LSTM だけ（GRU_Minimal の ckpt_path は data_arm を持たない）
+    """
+    size = {"time_enc": STAGE1_TIME_ENC, "hidden": STAGE1_HIDDEN, "num_layers": STAGE1_NUM_LAYERS,
+            "weight_decay": STAGE1_WEIGHT_DECAY}
+    if data_arm == "base":
+        return CELLS[cell].ckpt_path(seed, **size)
+    if cell != "lstm":
+        raise ValueError(f"data_arm は LSTM だけ: cell={cell}, data_arm={data_arm}")
+    return lm.ckpt_path(seed, **size, data_arm=data_arm)
 
 
-def load_pretrained(seed: int, cell: str = CELL, device: str = DEVICE) -> Any:
+def load_pretrained(seed: int, cell: str = CELL, device: str = DEVICE, data_arm: str = "base") -> Any:
     """Pre-trained のモデルを device に載せ、eval モードで戻す"""
-    return CELLS[cell].load_model(stage1_ckpt(seed, cell), device=device)
+    return CELLS[cell].load_model(stage1_ckpt(seed, cell, data_arm), device=device)
 
 
 def device_tag(device: str) -> str:
