@@ -8,8 +8,8 @@ notebooks/eval_candidates/eval_candidates.ipynb から呼ぶ。表は eval_overv
 比べる手法は group_eval_data.CANDIDATE_METHODS（種 42）:
     LSTM・GRU の Pre-trained / Fine-tuned、SA、P01 RCGAN（critic の幅 64）、P02 C-RNN-GAN（= P07 の B）、
     P03 TimeGAN（教師ありの項なし・あり）、P06 Attention RNN（2 つの再帰の層 × 3 つの注意）、
-    P07（A：LSTM を写した生成器、C：adv、§3-C：fm、D：pf。γ = 0.001・0.01・0.1・1）。
-    P04 は Stage 2 が未決なので入れていない
+    P04（BCE・WGAN × critic の幅 128・64）、
+    P07（A：LSTM を写した生成器、C：adv、§3-C：fm、D：pf。γ = 0.001・0.01・0.1・1）
 
 ★Pre-trained が別の Arm と同じ手法（P03 の教師あり、P07 の γ > 0）は、図の白抜きの丸に元の Arm の Pre-trained を
   描く（PRE_OF）。表では Fine-tuned の列だけが出る
@@ -27,10 +27,20 @@ flowchart TD
     LH --> GP["gradient_panels(histories)<br/>cos・勾配の大きさの比・rate_mse"]
     SC["data/processed/aggregates/{stem}.csv（種 42〜46）"] --> SS["seed_spread(names, seeds)<br/>model・seed・stage・metric・value"]
     SS --> SP["seed_panels(spread, keys)"]
+    TB --> AH["method_activity_heatmap(table, methods, prefix, title)<br/>行 = 手法、列 = 12 活動"]
+    TB --> G3["g3_share_bars(table, methods)"]
+    TB --> PC["eo.pre_fine_change(table, model_labels=CANDIDATE_LABELS)"]
+    PC --> PB["pre_fine_count_bars(chg)"]
+    RW["rows()"] --> MR["model_rows(borrow_pre)<br/>eop.ModelRow の list"]
+    MR --> GR["group_rows(name)<br/>PANEL_GROUPS の 1 組"]
+    MR --> UM["us_jp_models()<br/>縮み率の行"]
+    GR --> EOP["eop / ugp の図（rows=…）"]
+    MR --> EOP
 ```
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import textwrap
 from pathlib import Path
@@ -40,9 +50,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.axes import Axes
+from matplotlib.colors import LogNorm, Normalize, TwoSlopeNorm
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.ticker import NullFormatter
+from matplotlib.patches import Patch, Rectangle
+from matplotlib.ticker import MaxNLocator, NullFormatter
 
 import eval_overview as eo
 import eval_overview_plots as eop
@@ -459,4 +471,336 @@ def seed_panels(spread: pd.DataFrame, keys: list[str], title: str, ncols: int = 
                Line2D([], [], color=INK, lw=2.0, label="種の平均")]
     fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
     fig.suptitle(title, fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 図 5：手法 × 活動の色の表（活動ごとの指標）
+# ------------------------------------------------------------
+def _family_strip(ax: Axes, methods: list[ge.Method]) -> None:
+    """色の表の左に置く、行ごとの系統の色の帯"""
+    for i, m in enumerate(methods):
+        ax.add_patch(Rectangle((0, i - 0.5), 1, 1, color=FAMILY_COLORS[family_of(m.model)], lw=0))
+    ax.set_xlim(0, 1)
+    ax.set_ylim(len(methods) - 0.5, -0.5)
+    ax.set_xticks([])
+    ax.set_yticks(range(len(methods)), [m.label for m in methods], fontsize=7)
+    ax.tick_params(length=0)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+
+def method_activity_heatmap(table: pd.DataFrame, methods: list[ge.Method], prefix: str, title: str,
+                            diverging: bool = False, fmt: str = "{:.3f}", extra: tuple[tuple[str, str], ...] = (),
+                            clip_quantile: float = 0.95) -> Figure:
+    """活動ごとの指標（{prefix}{活動名}）を、行 手法 × 列 12 活動 の色の表にする（eop.activity_heatmap の行と列を
+    入れ替え、48 手法が縦に並ぶようにしたもの）
+
+    Note:
+        値が 3 桁にわたる指標が多いので、1 色の濃淡は対数で塗る。符号つきの指標（diverging）は、|値| の
+        clip_quantile 分位で色を頭打ちにする（TimeGAN などの大きな値で、ほかの手法の色が消えないように）。
+        セルの数値はどちらも元の値
+
+    Args:
+        table: build(seed).table
+        methods: 行に並べる手法（ov.methods）
+        prefix: 指標の key の頭（例: "mae_"・"curve_bias_pt_"）
+        title: 図のタイトル
+        diverging: True なら 0 を中心に 2 色で塗る
+        fmt: セルに書く数値の書式
+        extra: 12 活動の右に足す列（(指標の key, 列の名前)、例: 全活動の wMAPE）
+        clip_quantile: diverging のときの色の頭打ちの分位
+
+    Returns:
+        Figure
+    """
+    values = eop._value_lookup(table)
+    acts = list(eo.sc.st.Common)
+    cols = [(f"{prefix}{c.name}", ge.ACT_JA[int(c)]) for c in acts] + list(extra)
+    mat = np.array([[values.get((m.key, k), math.nan) for k, _ in cols] for m in methods])
+    finite = mat[np.isfinite(mat)]
+    fig, (ax_s, ax) = plt.subplots(1, 2, figsize=(0.66 * len(cols) + 3.6, 0.24 * len(methods) + 1.8),
+                                   width_ratios=[0.25, len(cols)], layout="constrained")
+    _family_strip(ax_s, methods)
+    if diverging:
+        lim = float(np.quantile(np.abs(finite), clip_quantile))
+        norm: Normalize = TwoSlopeNorm(vcenter=0.0, vmin=-lim, vmax=lim)
+        cmap = "RdBu_r"
+    else:
+        positive = finite[finite > 0]
+        norm = LogNorm(vmin=float(positive.min()), vmax=float(positive.max()))
+        cmap = "Blues"
+    im = ax.imshow(np.ma.masked_invalid(mat), cmap=cmap, norm=norm, aspect="auto")
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            v = mat[i, j]
+            if math.isnan(v):
+                continue
+            level = float(np.clip(norm(v), 0.0, 1.0))
+            dark = abs(level - 0.5) > 0.32 if diverging else level > 0.6
+            ax.text(j, i, fmt.format(v), ha="center", va="center", fontsize=5.8,
+                    color="white" if dark else "#191919")
+    for i in range(1, len(methods)):
+        if family_of(methods[i].model) != family_of(methods[i - 1].model):
+            ax.axhline(i - 0.5, color="white", lw=2.0)
+            ax_s.axhline(i - 0.5, color="white", lw=2.0)
+    ax.set_xticks(range(len(cols)), [textwrap.fill(name, 6) for _, name in cols], fontsize=7)
+    ax.xaxis.tick_top()
+    ax.set_yticks([])
+    ax.tick_params(length=0)
+    ax.grid(visible=False)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    fig.colorbar(im, ax=ax, shrink=0.5, pad=0.01, extend="both" if diverging else "neither")
+    handles = [Line2D([], [], marker="s", ls="", color=c, markersize=7, label=f) for f, c in FAMILY_COLORS.items()]
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
+    fig.suptitle(title, fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 図 6：群別の誤差の分解（G3）の積み上げ棒
+# ------------------------------------------------------------
+def g3_share_bars(table: pd.DataFrame, methods: list[ge.Method]) -> Figure:
+    """28 群の間のばらつきに占める項の割合を、応答ごとに手法（行）の積み上げ棒にする（eop.g3_share_bars の
+    候補モデル版。残り（灰色）は 1 − 4 項の和で、3 次の交互作用と標本誤差の分）
+
+    Args:
+        table: build(seed).table
+        methods: 行に並べる手法（ov.methods）
+
+    Returns:
+        Figure
+    """
+    values = eop._value_lookup(table)
+    responses = list(eo.G3_RESPONSES.items())
+    fig, axes = plt.subplots(1, len(responses), figsize=(2.6 * len(responses) + 2.4, 0.2 * len(methods) + 1.4),
+                             layout="constrained", sharey=True, squeeze=False)
+    ys = np.arange(len(methods))
+    for ax, (resp, resp_ja) in zip(axes[0], responses, strict=True):
+        left = np.zeros(len(methods))
+        for term, color in eop.G3_TERM_COLORS.items():
+            share = np.nan_to_num(np.array([values.get((m.key, f"g3_{resp}_{term}"), math.nan) for m in methods]))
+            ax.barh(ys, share, left=left, color=color, edgecolor="white", linewidth=0.8, height=0.75)
+            left += share
+        ax.barh(ys, np.clip(1.0 - left, 0.0, None), left=left, color=eop.G3_REST_COLOR, edgecolor="white",
+                linewidth=0.8, height=0.75)
+        for i in range(1, len(methods)):
+            if family_of(methods[i].model) != family_of(methods[i - 1].model):
+                ax.axhline(i - 0.5, color=INK, lw=0.6)
+        ax.set_title(textwrap.fill(resp_ja, 14), fontsize=9.5, loc="left")
+        ax.set_xlim(0, 1)
+        ax.set_xticks([0, 0.5, 1.0], ["0", "0.5", "1"])
+        ax.grid(visible=False)
+        ax.tick_params(labelsize=7.5, colors=INK)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    axes[0][0].set_yticks(ys, [m.label for m in methods], fontsize=7)
+    axes[0][0].set_ylim(len(methods) - 0.5, -0.5)
+    handles = [Patch(color=c, label=eo.G3_TERMS[t].removesuffix("の割合")) for t, c in eop.G3_TERM_COLORS.items()]
+    handles.append(Patch(color=eop.G3_REST_COLOR, label="残り"))
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
+    fig.suptitle("28 群の間のばらつきに占める項の割合", fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 図 7：Pre-trained → Fine-tuned で指標が動いた向き
+# ------------------------------------------------------------
+def pre_fine_count_bars(chg: pd.DataFrame) -> Figure:
+    """分類ごとに、Fine − Pre が良い向き・悪い向き・同じだった指標の数を、モデルの積み上げ横棒にする
+    （eop.pre_fine_count_bars の候補モデル版。向きの無い指標は数えない。棒の中の数字が指標の数）
+
+    Args:
+        chg: eo.pre_fine_change(table, model_labels=ge.CANDIDATE_LABELS) の戻り値
+
+    Returns:
+        Figure
+    """
+    sub = chg.loc[chg["向き"] != "—"]
+    cats = [c for c in eo.CATEGORIES if c in set(sub["分類"])]
+    models = [lab for lab in ge.CANDIDATE_LABELS.values() if lab in set(sub["モデル"])]
+    ncols = 3
+    nrows = math.ceil(len(cats) / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.4 * ncols + 1.6, (0.2 * len(models) + 0.9) * nrows + 0.6),
+                             squeeze=False, sharey=True, layout="constrained")
+    for ax, cat in zip(axes.flat, cats, strict=False):
+        cnt = (sub.loc[sub["分類"] == cat].groupby(["モデル", "向き"]).size().unstack(fill_value=0)
+               .reindex(index=models, columns=list(eop.CHANGE_COLORS), fill_value=0))
+        left = np.zeros(len(models))
+        for kind, col in eop.CHANGE_COLORS.items():
+            v = cnt[kind].to_numpy(dtype=np.float64)
+            ax.barh(range(len(models)), v, left=left, color=col, height=0.72, edgecolor="white", linewidth=0.8)
+            for i, (x0, w) in enumerate(zip(left, v, strict=True)):
+                if w > 0:
+                    ax.text(x0 + w / 2, i, f"{int(w)}", ha="center", va="center", fontsize=6.5,
+                            color="#191919" if kind == "同じ" else "white")
+            left += v
+        ax.set_ylim(len(models) - 0.5, -0.5)
+        ax.set_title(textwrap.fill(cat, 22), fontsize=9, loc="left")
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.grid(visible=False)
+        ax.tick_params(labelsize=7.5, colors=INK)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    for ax in list(axes.flat)[len(cats):]:
+        ax.set_visible(False)
+    for row_axes in axes:
+        row_axes[0].set_yticks(range(len(models)), models, fontsize=7.5)
+    handles = [Patch(color=c, label=k) for k, c in eop.CHANGE_COLORS.items()]
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=9)
+    fig.suptitle("Pre-trained → Fine-tuned で指標が動いた向き（向きの無い指標は除く）", fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 行（eop.ModelRow）：プールから描く eval_overview の図に、候補モデルを渡す
+# ------------------------------------------------------------
+# 組の中の色（dataviz の参照パレットの 1〜7。validate_palette.js で隣どうしの CVD ΔE 11.8・通常 20.5、2026-12-07）。
+# LSTM は基準として組のすべてに入れ、黒で描く（カテゴリの色ではなく基準の印）
+GROUP_PALETTE: tuple[str, ...] = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2")
+LSTM_REF_COLOR = "#191919"
+
+# 1 つの軸に重ねる図を分ける組（組の名前 → (題, Arm のキー)）。1 組 = 1 枚、LSTM はどの組にも入れる
+PANEL_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "base": ("基準（LSTM・GRU・SA）", ("lstm", "gru_minimal", "sa")),
+    "p01_p04": ("P01 RCGAN・P04 損失の比較", ("lstm", "rcgan_ch64", "rcgan_bce_ch128", "rcgan_bce_ch64",
+                                             "rcgan_wgan_ch128", "rcgan_wgan_ch64")),
+    "p02_p03": ("P02 C-RNN-GAN・P03 TimeGAN", ("lstm", "advft_gan_none", "timegan", "timegan_sup")),
+    "p06": ("P06 Attention RNN", ("lstm", "attn_lstm", "attn_gru", "attn_lstm_dot", "attn_gru_dot",
+                                  "attn_lstm_multihead", "attn_gru_multihead")),
+    "p07_adv": ("P07 A と C adv", ("lstm", "advft_lstm_none", "advft_gan_none",
+                                   *[f"advft_gan_adv_gam{g:g}" for g in GAMMAS])),
+    "p07_fm": ("P07 §3-C fm", ("lstm", "advft_gan_none", *[f"advft_gan_fm_gam{g:g}" for g in GAMMAS])),
+    "p07_pf": ("P07 D pf", ("lstm", "advft_pf_none", *[f"advft_pf_pf_gam{g:g}" for g in GAMMAS])),
+}
+
+
+def model_rows(borrow_pre: bool = False) -> list[eop.ModelRow]:
+    """rows() の行を eop.ModelRow にする（色は系統の色）
+
+    Args:
+        borrow_pre: True なら、Pre-trained が別の Arm と同じ手法（P03 教師あり・P07 γ > 0）にも元の Arm の
+            Pre-trained を付ける（日米差の縮み率・Pre → Fine の矢印に使う）。False なら Fine-tuned だけ
+            （同じ Pre を何度も描かない）
+
+    Returns:
+        上から rows() の順の行。name は Arm のキー（SA は "sa"）
+    """
+    out: list[eop.ModelRow] = []
+    for label, pre, fine, fam in rows():
+        color = FAMILY_COLORS[fam]
+        if pre == "sa":
+            out.append(eop.ModelRow("sa", "SA", "SA", (("sa", "sa"),), color))
+            continue
+        arm = fine.removesuffix("_fine")
+        own = pre == f"{arm}_pre"
+        keys = ((pre, "pre"), (fine, "fine")) if own or borrow_pre else ((fine, "fine"),)
+        out.append(eop.ModelRow(arm, label, label, keys, color))
+    return out
+
+
+def group_rows(name: str, borrow_pre: bool = False) -> list[eop.ModelRow]:
+    """PANEL_GROUPS の 1 組の行。LSTM は黒、ほかは組の中で GROUP_PALETTE の順の色
+
+    Args:
+        name: PANEL_GROUPS の key
+        borrow_pre: model_rows と同じ
+
+    Returns:
+        行の list
+    """
+    by_name = {r.name: r for r in model_rows(borrow_pre)}
+    out: list[eop.ModelRow] = []
+    colors = iter(GROUP_PALETTE)
+    for arm in PANEL_GROUPS[name][1]:
+        color = LSTM_REF_COLOR if arm == "lstm" else next(colors)
+        out.append(dataclasses.replace(by_name[arm], color=color))
+    return out
+
+
+def pick_rows(names: tuple[str, ...], borrow_pre: bool = True) -> list[eop.ModelRow]:
+    """名前を挙げたモデルの行（色は GROUP_PALETTE の順。日米差の散布図など、数モデルだけを描く図に使う）
+
+    Args:
+        names: Arm のキー（最大 len(GROUP_PALETTE) 個）
+        borrow_pre: model_rows と同じ
+
+    Returns:
+        行の list
+    """
+    by_name = {r.name: r for r in model_rows(borrow_pre)}
+    return [dataclasses.replace(by_name[n], color=c) for n, c in zip(names, GROUP_PALETTE, strict=False)]
+
+
+def us_jp_models() -> list[tuple[str, str, str]]:
+    """日米差の縮み率の行（モデルの名前, Pre の key, Fine の key）。Pre が別の Arm のものは元の Arm の Pre"""
+    return [(r.label, r.keys[0][0], r.keys[1][0]) for r in model_rows(borrow_pre=True) if r.name != "sa"]
+
+
+def model_labels(borrow_pre: bool = False) -> list[str]:
+    """縮み率・Fine − Pre の表の列の順（モデルの名前）"""
+    return [r.label for r in model_rows(borrow_pre) if r.name != "sa"]
+
+
+# ------------------------------------------------------------
+# 図 8：学習に使った量と使っていない量（eval_overview の 5 章）
+# ------------------------------------------------------------
+def trained_vs_untrained(table: pd.DataFrame, y_key: str, ylabel: str, ncols: int = 4) -> Figure:
+    """横軸 A* との二乗誤差（学習に使った量、対数）× 縦軸 学習に使っていない量を、PANEL_GROUPS の組ごとのパネルに描く
+
+    白抜き = Pre-trained、塗り = Fine-tuned、矢印 = Stage 2 の変化、ひし形 = SA。軸の範囲は全パネルで共通。
+    rule_H_all のように ATUS の値がある指標は、灰色の破線で ATUS 平日（目盛り）を引く
+
+    Args:
+        table: build(seed).table
+        y_key: 縦軸の指標の key（例: "exact_mae"・"rule_H_all"）
+        ylabel: 縦軸の名前
+        ncols: 1 行のパネルの数
+
+    Returns:
+        Figure
+    """
+    values = eop._value_lookup(table)
+    names = list(PANEL_GROUPS)
+    nrows = math.ceil(len(names) / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.9 * ncols, 3.4 * nrows + 0.6), sharex=True, sharey=True,
+                             squeeze=False, layout="constrained")
+    atus = values.get((eo.ATUS_KEY, y_key), math.nan)
+    for ax, name in zip(axes.flat, names, strict=False):
+        for r in group_rows(name, borrow_pre=True):
+            pts = {stage: (values.get((k, "rate_mse"), math.nan), values.get((k, y_key), math.nan))
+                   for k, stage in r.keys}
+            if "sa" in pts:
+                ax.scatter(*pts["sa"], s=48, marker="D", color=r.color, edgecolors="white", linewidths=1.2,
+                           zorder=4, label=r.label)
+                continue
+            if "pre" in pts and pts["pre"] != pts["fine"]:
+                ax.annotate("", xy=pts["fine"], xytext=pts["pre"],
+                            arrowprops={"arrowstyle": "-|>", "color": r.color, "lw": 1.1, "shrinkA": 4, "shrinkB": 4})
+                ax.scatter(*pts["pre"], s=40, facecolors="white", edgecolors=r.color, linewidths=1.5, zorder=3)
+            ax.scatter(*pts["fine"], s=40, color=r.color, edgecolors="white", linewidths=1.0, zorder=4, label=r.label)
+        if not math.isnan(atus):
+            ax.axhline(atus, color=ATUS_COLOR, ls="--", lw=1.0, zorder=1)
+        ax.set_xscale("log")
+        ax.set_title(PANEL_GROUPS[name][0], fontsize=9.5, loc="left")
+        ax.legend(fontsize=6.5, frameon=False, loc="best")
+        ax.tick_params(labelsize=7.5, colors=INK)
+        ax.grid(color="#ececec", lw=0.6)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    for ax in list(axes.flat)[len(names):]:
+        ax.set_visible(False)
+    for ax in axes[-1]:
+        ax.set_xlabel("A* との二乗誤差（学習に使った量）", fontsize=8, color=INK)
+    for ax in axes[:, 0]:
+        ax.set_ylabel(ylabel, fontsize=8, color=INK)
+    handles = [Line2D([], [], marker="o", ls="", markerfacecolor="white", markeredgecolor=INK, markersize=6,
+                      markeredgewidth=1.5, label="Pre-trained（P07 γ > 0・P03 教師ありは元の Arm）"),
+               Line2D([], [], marker="o", ls="", color=INK, markersize=6, label="Fine-tuned"),
+               Line2D([], [], marker="D", ls="", color=INK, markersize=6, label="SA")]
+    if not math.isnan(atus):
+        handles.append(Line2D([], [], color=ATUS_COLOR, ls="--", lw=1.0, label="ATUS 平日（目盛り）"))
+    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
+    fig.suptitle(f"学習に使った量と使っていない量：{ylabel}", fontsize=12)
     return fig

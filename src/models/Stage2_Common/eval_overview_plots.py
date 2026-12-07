@@ -15,6 +15,10 @@ eval_overview_plots.py
 5. curve_error_summary / curve_error_panels / group_slot_heatmaps: 時刻別行動者率の誤差（全国の曲線と群別の
    セル）。一覧表ではなく eo.slot_errors の戻り値から描く
 
+モデルごとのパネル・線を描く図（4・5、group_fit_panels・group_activity_heatmaps・pre_fine_heatmap）は、行を
+ModelRow の list（rows）で外から渡せる。既定（None）は default_rows() = 11 手法。候補モデルの比較は
+eval_candidates.model_rows / group_rows を渡す
+
 データの流れ:
 
 ```mermaid
@@ -42,9 +46,10 @@ flowchart LR
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Container
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -311,7 +316,44 @@ def _model_keys(model: str) -> list[tuple[str, str]]:
     return [("sa", "sa")] if model == "sa" else [(f"{model}_{s}", s) for s in mp.STAGES]
 
 
-def hamming_hist_panels(dist: eo.PairDistributions) -> Figure:
+@dataclasses.dataclass(frozen=True)
+class ModelRow:
+    """モデルごとのパネル・線を描く図の 1 行（1 モデル）
+
+    Attributes:
+        name: 行の名前（Arm のキー。SA は "sa"）
+        label: 表の列と同じモデルの名前（例: LSTM。縮み率の表の model 列と合わせる）
+        title: パネルの題・凡例の名前（例: GRU（補足））
+        keys: (手法の key, 段階) の並び。段階は "pre"・"fine"・"sa"。Pre を持たない行は Fine だけ
+        color: 色
+    """
+    name: str
+    label: str
+    title: str
+    keys: tuple[tuple[str, str], ...]
+    color: str
+
+    @property
+    def is_sa(self) -> bool:
+        """SA の行か（ひし形で描く）"""
+        return any(stage == "sa" for _, stage in self.keys)
+
+    def key_of(self, stage: str) -> str | None:
+        """段階 stage の手法の key（無ければ None）"""
+        return next((k for k, s in self.keys if s == stage), None)
+
+
+def default_rows() -> list[ModelRow]:
+    """eval_overview の 11 手法の行（LSTM・VAE・GAN・DDPM・GRU・SA）"""
+    return [ModelRow(m, _row_label(m), _model_title(m), tuple(_model_keys(m)), MODEL_COLORS[m]) for m in _rows()]
+
+
+def _present(rows: list[ModelRow] | None, keys: Container[str]) -> list[ModelRow]:
+    """rows（None なら default_rows()）のうち、keys に手法の key が 1 つでもある行"""
+    return [r for r in (default_rows() if rows is None else rows) if any(k in keys for k, _ in r.keys)]
+
+
+def hamming_hist_panels(dist: eo.PairDistributions, rows: list[ModelRow] | None = None, ncols: int = 3) -> Figure:
     """全組の個票間ハミング距離の分布を、モデルごとのパネルで ATUS 平日と重ねる
 
     破線 = Pre-trained、実線 = Fine-tuned（SA は実線だけ）、灰色の塗り = ATUS 平日、点線 = ATUS の平均。
@@ -319,12 +361,13 @@ def hamming_hist_panels(dist: eo.PairDistributions) -> Figure:
 
     Args:
         dist: eo.pair_distributions の戻り値
+        rows: パネルにするモデル。None なら default_rows()
+        ncols: 1 行のパネルの数
 
     Returns:
         Figure
     """
-    models = [m for m in _rows() if any(k in dist.hist for k, _ in _model_keys(m))]
-    ncols = 3
+    models = _present(rows, dist.hist)
     nrows = math.ceil(len(models) / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.3 * ncols, 3.3 * nrows), sharex=True, sharey=True,
                              squeeze=False, layout="constrained")
@@ -334,14 +377,14 @@ def hamming_hist_panels(dist: eo.PairDistributions) -> Figure:
             x = np.arange(len(atus)) / (len(atus) - 1)
             ax.fill_between(x, atus / atus.sum(), step="mid", color=ATUS_FILL, label="ATUS 平日", zorder=1)
             ax.axvline(dist.mean(eo.ATUS_KEY), color=ATUS_COLOR, lw=1.0, ls=":")
-        for key, stage in _model_keys(model):
+        for key, stage in model.keys:
             if key not in dist.hist:
                 continue
             h = dist.hist[key]
             x = np.arange(len(h)) / (len(h) - 1)
-            ax.step(x, h / h.sum(), where="mid", color=MODEL_COLORS[model], lw=1.5,
+            ax.step(x, h / h.sum(), where="mid", color=model.color, lw=1.5,
                     ls="--" if stage == "pre" else "-", label=ge.STAGE_LABELS.get(stage, "SA"), zorder=2)
-        ax.set_title(_model_title(model), fontsize=12)
+        ax.set_title(model.title, fontsize=12)
         ax.legend(fontsize=8, frameon=False, loc="upper left")
         ax.set_xlim(0.1, 1.0)
     for ax in axes.flat[len(models):]:
@@ -354,29 +397,30 @@ def hamming_hist_panels(dist: eo.PairDistributions) -> Figure:
     return fig
 
 
-def group_hamming_panels(dist: eo.PairDistributions) -> Figure:
+def group_hamming_panels(dist: eo.PairDistributions, rows: list[ModelRow] | None = None, ncols: int = 3) -> Figure:
     """28 群それぞれの、群の中の個票間ハミング距離の平均を、モデルごとのパネルで並べる
 
     白抜きの丸 = Pre-trained、塗りの丸 = Fine-tuned（SA は塗りの丸だけ）、線 = Pre → Fine、縦棒 = ATUS 平日
 
     Args:
         dist: eo.pair_distributions の戻り値
+        rows: パネルにするモデル。None なら default_rows()
+        ncols: 1 行のパネルの数
 
     Returns:
         Figure
     """
-    models = [m for m in _rows() if any(k in dist.by_group for k, _ in _model_keys(m))]
-    ncols = 3
+    models = _present(rows, dist.by_group)
     nrows = math.ceil(len(models) / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(5.0 * ncols, 4.6 * nrows), sharex=True, sharey=True,
                              squeeze=False, layout="constrained")
     yy = np.arange(len(next(iter(dist.by_group.values()))))
     for ax, model in zip(axes.flat, models):
-        c = MODEL_COLORS[model]
+        c = model.color
         if eo.ATUS_KEY in dist.by_group:
             ax.scatter(dist.by_group[eo.ATUS_KEY], yy, marker="|", s=120, color=ATUS_COLOR, linewidths=2,
                        zorder=2)
-        pts = {stage: dist.by_group[key] for key, stage in _model_keys(model) if key in dist.by_group}
+        pts = {stage: dist.by_group[key] for key, stage in model.keys if key in dist.by_group}
         if "pre" in pts and "fine" in pts:
             ax.hlines(yy, pts["pre"], pts["fine"], color=c, lw=1.0, alpha=0.6, zorder=2)
         if "pre" in pts:
@@ -384,7 +428,7 @@ def group_hamming_panels(dist: eo.PairDistributions) -> Figure:
         for stage in ("fine", "sa"):
             if stage in pts:
                 ax.scatter(pts[stage], yy, s=28, color=c, edgecolors="white", zorder=4)
-        ax.set_title(_model_title(model), fontsize=12)
+        ax.set_title(model.title, fontsize=12)
         ax.set_yticks(yy, [group_label(int(d)) for d in yy], fontsize=7.5)
         ax.set_ylim(len(yy) - 0.5, -0.5)
     for ax in axes.flat[len(models):]:
@@ -402,7 +446,7 @@ def group_hamming_panels(dist: eo.PairDistributions) -> Figure:
 FLOOR_COLOR = "#999999"   # 群別の適合の図で、床（標本誤差だけで残る MAE）の印
 
 
-def group_fit_panels(fit: pd.DataFrame) -> Figure:
+def group_fit_panels(fit: pd.DataFrame, rows: list[ModelRow] | None = None, ncols: int = 3) -> Figure:
     """28 群それぞれの、時刻別行動者率の A* との MAE（12 活動の平均、pt）を、モデルごとのパネルで並べる
 
     白抜きの丸 = Pre-trained、塗りの丸 = Fine-tuned、線 = Pre → Fine、ひし形 = SA、縦棒 = ATUS 平日（目盛り）、
@@ -410,25 +454,27 @@ def group_fit_panels(fit: pd.DataFrame) -> Figure:
 
     Args:
         fit: eo.group_rate_fit の戻り値
+        rows: パネルにするモデル。None なら default_rows()。床は最初の行の Pre/Fine のプールのもの
+        ncols: 1 行のパネルの数
 
     Returns:
         Figure
     """
     sub = fit.loc[fit["activity"] == eo.GROUP_FIT_ALL]
     mae = {str(k): g.sort_values("d")["mae_pt"].to_numpy(dtype=np.float64) for k, g in sub.groupby("method_key")}
-    floor = sub.loc[sub["method_key"] == ge.METHODS[0].key].sort_values("d")["floor_pt"].to_numpy(dtype=np.float64)
-    models = [m for m in _rows() if any(k in mae for k, _ in _model_keys(m))]
-    ncols = 3
+    models = _present(rows, mae)
+    floor_key = next(k for r in models for k, s in r.keys if s != "sa" and k in mae)
+    floor = sub.loc[sub["method_key"] == floor_key].sort_values("d")["floor_pt"].to_numpy(dtype=np.float64)
     nrows = math.ceil(len(models) / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(5.0 * ncols, 4.6 * nrows), sharex=True, sharey=True,
                              squeeze=False, layout="constrained")
     yy = np.arange(len(floor))
     for ax, model in zip(axes.flat, models):
-        c = MODEL_COLORS[model]
+        c = model.color
         ax.scatter(floor, yy, marker="x", s=18, color=FLOOR_COLOR, linewidths=1.0, zorder=2)
         if eo.ATUS_KEY in mae:
             ax.scatter(mae[eo.ATUS_KEY], yy, marker="|", s=120, color=ATUS_COLOR, linewidths=2, zorder=2)
-        pts = {stage: mae[key] for key, stage in _model_keys(model) if key in mae}
+        pts = {stage: mae[key] for key, stage in model.keys if key in mae}
         if "pre" in pts and "fine" in pts:
             ax.hlines(yy, pts["pre"], pts["fine"], color=c, lw=1.0, alpha=0.6, zorder=2)
         if "pre" in pts:
@@ -437,7 +483,7 @@ def group_fit_panels(fit: pd.DataFrame) -> Figure:
             ax.scatter(pts["fine"], yy, s=28, color=c, edgecolors="white", zorder=4)
         if "sa" in pts:
             ax.scatter(pts["sa"], yy, s=30, marker="D", color=c, edgecolors="white", zorder=4)
-        ax.set_title(_model_title(model), fontsize=12)
+        ax.set_title(model.title, fontsize=12)
         ax.set_yticks(yy, [group_label(int(d)) for d in yy], fontsize=7.5)
         ax.set_ylim(len(yy) - 0.5, -0.5)
         ax.set_xscale("log")
@@ -464,13 +510,16 @@ GROUP_HEATMAP_VALUES: dict[str, tuple[str, str]] = {
 }
 
 
-def group_activity_heatmaps(fit: pd.DataFrame, stage: str = "fine", value: str = "mae_pt") -> Figure:
+def group_activity_heatmaps(fit: pd.DataFrame, stage: str = "fine", value: str = "mae_pt",
+                            rows: list[ModelRow] | None = None, ncols: int = 3) -> Figure:
     """群 × 活動の MAE（pt）か wMAPE を、モデルごとのパネルの色の表にする（色の目盛りは全パネルで共通、対数）
 
     Args:
         fit: eo.group_rate_fit の戻り値
         stage: "pre" か "fine"。SA のパネルは stage によらず SA の値
         value: 塗る列。"mae_pt" か "wmape"（GROUP_HEATMAP_VALUES の key）
+        rows: パネルにするモデル。None なら default_rows()。段階 stage の key を持たない行は描かない
+        ncols: 1 行のパネルの数
 
     Raises:
         ValueError: value が GROUP_HEATMAP_VALUES に無いとき
@@ -484,24 +533,26 @@ def group_activity_heatmaps(fit: pd.DataFrame, stage: str = "fine", value: str =
     sub = fit.loc[fit["activity"] != eo.GROUP_FIT_ALL]
     acts = [c.name for c in eo.sc.st.Common]
     mats: dict[str, npt.NDArray[np.float64]] = {}
-    for model in _rows():
-        key = "sa" if model == "sa" else f"{model}_{stage}"
+    titles: dict[str, str] = {}
+    for model in default_rows() if rows is None else rows:
+        key = model.key_of("sa") if model.is_sa else model.key_of(stage)
+        if key is None:
+            continue
         g = sub.loc[sub["method_key"] == key]
         if g.empty:
             continue
         piv = g.pivot(index="d", columns="activity", values=value)[acts]
-        mats[model] = piv.to_numpy(dtype=np.float64)
+        mats[model.name] = piv.to_numpy(dtype=np.float64)
+        titles[model.name] = model.title + ("" if model.is_sa else f" {ge.STAGE_LABELS[stage]}")
     allv = np.concatenate([m[np.isfinite(m) & (m > 0)] for m in mats.values()])
     norm = LogNorm(vmin=float(allv.min()), vmax=float(allv.max()))
-    ncols = 3
     nrows = math.ceil(len(mats) / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.6 * ncols, 6.4 * nrows), sharey=True, squeeze=False,
                              layout="constrained")
     im = None
     for ax, (model, mat) in zip(axes.flat, mats.items()):
         im = ax.imshow(mat, cmap="Blues", norm=norm, aspect="auto")
-        stage_label = "" if model == "sa" else f" {ge.STAGE_LABELS[stage]}"
-        ax.set_title(_model_title(model) + stage_label, fontsize=11)
+        ax.set_title(titles[model], fontsize=11)
         ax.set_xticks(range(len(acts)), [ge.ACT_JA[int(c)] for c in eo.sc.st.Common], fontsize=7, rotation=90)
         ax.set_yticks(range(mat.shape[0]), [group_label(d) for d in range(mat.shape[0])], fontsize=7)
         ax.tick_params(length=0)
@@ -529,7 +580,7 @@ def _slot_axis(ax: Axes) -> None:
     ax.set_xlim(-0.5, 95.5)
 
 
-def curve_error_summary(se: eo.SlotErrors) -> Figure:
+def curve_error_summary(se: eo.SlotErrors, rows: list[ModelRow] | None = None, title: str = "") -> Figure:
     """全国曲線の誤差を、活動ごとに 96 スロットの平均 |誤差| と最大 |誤差| の 2 枚のパネルで並べる
 
     白抜きの丸 = Pre-trained、塗りの丸 = Fine-tuned、矢印 = Pre → Fine、ひし形 = SA。値は 3.8 節の
@@ -537,12 +588,14 @@ def curve_error_summary(se: eo.SlotErrors) -> Figure:
 
     Args:
         se: eo.slot_errors の戻り値
+        rows: 描くモデル。None なら default_rows()
+        title: 図のタイトルの後ろに足す文字（例: 組の名前）
 
     Returns:
         Figure
     """
     acts = list(eo.sc.st.Common)
-    models = [m for m in _rows() if any(k in se.national for k, _ in _model_keys(m))]
+    models = _present(rows, se.national)
     stats: list[tuple[str, Callable[[npt.NDArray[np.float64]], float]]] = [
         ("平均 |誤差|（pt、96 スロット）", lambda e: float(np.nanmean(np.abs(e)))),
         ("最大 |誤差|（pt）", lambda e: float(np.nanmax(np.abs(e))))]
@@ -552,8 +605,8 @@ def curve_error_summary(se: eo.SlotErrors) -> Figure:
         for i, c in enumerate(acts):
             for j, model in enumerate(models):
                 y = i - 0.4 + step * (j + 0.5)
-                col = MODEL_COLORS[model]
-                pts = {stage: stat(se.national[key][int(c)]) for key, stage in _model_keys(model) if key in se.national}
+                col = model.color
+                pts = {stage: stat(se.national[key][int(c)]) for key, stage in model.keys if key in se.national}
                 if "sa" in pts:
                     ax.scatter([pts["sa"]], [y], s=30, marker="D", color=col, edgecolors="white", zorder=4)
                     continue
@@ -568,52 +621,55 @@ def curve_error_summary(se: eo.SlotErrors) -> Figure:
         ax.grid(axis="y", visible=False)
     axes[0].set_yticks(range(len(acts)), [ge.ACT_JA[int(c)] for c in acts])
     axes[0].set_ylim(len(acts) - 0.5, -0.5)
-    handles = [Line2D([], [], marker="D" if m == "sa" else "o", ls="", color=MODEL_COLORS[m], label=_model_title(m))
-               for m in models]
+    handles = [Line2D([], [], marker="D" if m.is_sa else "o", ls="", color=m.color, label=m.title) for m in models]
     handles += [Line2D([], [], marker="o", ls="", mfc="white", mec=INK, mew=1.4, label="Pre-trained"),
                 Line2D([], [], marker="o", ls="", color=INK, label="Fine-tuned")]
     fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=10)
-    fig.suptitle("全国の時刻別行動者率の A* との誤差", fontsize=14)
+    fig.suptitle("全国の時刻別行動者率の A* との誤差" + title, fontsize=14)
     return fig
 
 
-def curve_error_panels(se: eo.SlotErrors) -> Figure:
+def curve_error_panels(se: eo.SlotErrors, rows: list[ModelRow] | None = None, title: str = "") -> Figure:
     """全国曲線の誤差（生成 − A*、pt）を、活動 1 つ = パネル 1 枚で時刻に沿って描く
 
     破線 = Pre-trained、実線 = Fine-tuned、色 = モデル。縦軸の範囲はパネルごとに違う
 
     Args:
         se: eo.slot_errors の戻り値
+        rows: 描くモデル。None なら default_rows()
+        title: 図のタイトルの後ろに足す文字（例: 組の名前）
 
     Returns:
         Figure
     """
     acts = list(eo.sc.st.Common)
-    models = [m for m in _rows() if any(k in se.national for k, _ in _model_keys(m))]
+    models = _present(rows, se.national)
     x = np.arange(se.national_truth.shape[1])
     fig, axes = plt.subplots(4, 3, figsize=(15, 13), sharex=True, layout="constrained")
     for ax, c in zip(axes.flat, acts):
         for model in models:
-            for key, stage in _model_keys(model):
+            for key, stage in model.keys:
                 if key not in se.national:
                     continue
                 ls, lw = ("--", 1.0) if stage == "pre" else ("-", 1.5)
-                ax.plot(x, se.national[key][int(c)], color=MODEL_COLORS[model], ls=ls, lw=lw,
+                ax.plot(x, se.national[key][int(c)], color=model.color, ls=ls, lw=lw,
                         alpha=0.85 if stage == "pre" else 1.0)
         ax.axhline(0.0, color=INK, lw=0.7)
         ax.set_title(ge.ACT_JA[int(c)], fontsize=11, loc="left")
         _slot_axis(ax)
     for ax in axes[:, 0]:
         ax.set_ylabel("生成 − A*（pt）")
-    handles = [Line2D([], [], color=MODEL_COLORS[m], lw=1.5, label=_model_title(m)) for m in models]
+    handles = [Line2D([], [], color=m.color, lw=1.5, label=m.title) for m in models]
     handles += [Line2D([], [], color=INK, ls="--", lw=1.0, label="Pre-trained"),
                 Line2D([], [], color=INK, lw=1.5, label="Fine-tuned")]
-    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=10)
-    fig.suptitle("全国の時刻別行動者率の誤差（正 = 生成が多い）", fontsize=14)
+    ncol = len(handles) if rows is None else min(len(handles), 6)
+    fig.legend(handles=handles, loc="outside lower center", ncol=ncol, frameon=False, fontsize=10)
+    fig.suptitle("全国の時刻別行動者率の誤差（正 = 生成が多い）" + title, fontsize=14)
     return fig
 
 
-def slot_wmape_panels(se: eo.SlotErrors, pop: npt.NDArray[np.float64]) -> Figure:
+def slot_wmape_panels(se: eo.SlotErrors, pop: npt.NDArray[np.float64], rows: list[ModelRow] | None = None,
+                      title: str = "") -> Figure:
     """活動 1 つ = パネル 1 枚で、時刻別の wMAPE（eo.slot_wmape、28 群を人口で加重）を時刻に沿って描く
 
     破線 = Pre-trained、実線 = Fine-tuned、色 = モデル。縦軸は対数（A* の小さい時刻で値が桁違いに大きくなるため）。
@@ -622,13 +678,15 @@ def slot_wmape_panels(se: eo.SlotErrors, pop: npt.NDArray[np.float64]) -> Figure
     Args:
         se: eo.slot_errors の戻り値
         pop: 28 群の日本の推定人口, (28,)
+        rows: 描くモデル。None なら default_rows()
+        title: 図のタイトルの後ろに足す文字（例: 組の名前）
 
     Returns:
         Figure
     """
     wm = eo.slot_wmape(se, pop)
     acts = list(eo.sc.st.Common)
-    models = [m for m in _rows() if any(k in wm for k, _ in _model_keys(m))]
+    models = _present(rows, wm)
     x = np.arange(se.national_truth.shape[1])
     fig, axes = plt.subplots(4, 3, figsize=(15, 13), sharex=True, layout="constrained")
     for ax, c in zip(axes.flat, acts):
@@ -641,11 +699,11 @@ def slot_wmape_panels(se: eo.SlotErrors, pop: npt.NDArray[np.float64]) -> Figure
         ax.set_zorder(twin.get_zorder() + 1)
         ax.patch.set_visible(False)
         for model in models:
-            for key, stage in _model_keys(model):
+            for key, stage in model.keys:
                 if key not in wm:
                     continue
                 ls, lw = ("--", 1.0) if stage == "pre" else ("-", 1.5)
-                ax.plot(x, wm[key][int(c)], color=MODEL_COLORS[model], ls=ls, lw=lw,
+                ax.plot(x, wm[key][int(c)], color=model.color, ls=ls, lw=lw,
                         alpha=0.85 if stage == "pre" else 1.0)
         ax.set_yscale("log")
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
@@ -653,16 +711,18 @@ def slot_wmape_panels(se: eo.SlotErrors, pop: npt.NDArray[np.float64]) -> Figure
         _slot_axis(ax)
     for ax in axes[:, 0]:
         ax.set_ylabel("wMAPE（対数）")
-    handles = [Line2D([], [], color=MODEL_COLORS[m], lw=1.5, label=_model_title(m)) for m in models]
+    handles = [Line2D([], [], color=m.color, lw=1.5, label=m.title) for m in models]
     handles += [Line2D([], [], color=INK, ls="--", lw=1.0, label="Pre-trained"),
                 Line2D([], [], color=INK, lw=1.5, label="Fine-tuned"),
                 Patch(color=ATUS_FILL, label="A* の全国曲線（右の軸、%）")]
-    fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=10)
-    fig.suptitle("時刻別の wMAPE（Σ_d π_d |生成 − A*| ÷ Σ_d π_d A*、28 群を日本の推定人口で加重）", fontsize=14)
+    ncol = len(handles) if rows is None else min(len(handles), 6)
+    fig.legend(handles=handles, loc="outside lower center", ncol=ncol, frameon=False, fontsize=10)
+    fig.suptitle("時刻別の wMAPE（Σ_d π_d |生成 − A*| ÷ Σ_d π_d A*、28 群を日本の推定人口で加重）" + title, fontsize=14)
     return fig
 
 
-def group_slot_heatmaps(se: eo.SlotErrors, activity: int) -> Figure:
+def group_slot_heatmaps(se: eo.SlotErrors, activity: int, rows: list[ModelRow] | None = None,
+                        title: str = "") -> Figure:
     """1 つの活動の群別の誤差（生成 − A*、pt）を、群 × スロットの色の表で描く
 
     行 = モデル、列 = Pre-trained / Fine-tuned、最後の行に SA。赤 = 生成が多い、青 = 少ない。色の目盛りは
@@ -671,13 +731,16 @@ def group_slot_heatmaps(se: eo.SlotErrors, activity: int) -> Figure:
     Args:
         se: eo.slot_errors の戻り値
         activity: 活動の番号（sc.st.Common の値）
+        rows: 描くモデル。None なら default_rows()。SA の行があれば最後に SA を置く。Pre を持たない行は Fine だけ
+        title: 図のタイトルの後ろに足す文字（例: 組の名前）
 
     Returns:
         Figure
     """
-    models = [m for m in _rows() if m != "sa" and any(k in se.group for k, _ in _model_keys(m))]
-    has_sa = "sa" in se.group
-    keys = [key for model in models for key, _ in _model_keys(model) if key in se.group] + (["sa"] if has_sa else [])
+    present = _present(rows, se.group)
+    models = [m for m in present if not m.is_sa]
+    has_sa = any(m.is_sa for m in present)
+    keys = [key for model in models for key, _ in model.keys if key in se.group] + (["sa"] if has_sa else [])
     lim = max(float(np.nanmax(np.abs(se.group[key][:, activity]))) for key in keys)
     norm = TwoSlopeNorm(vmin=-lim, vcenter=0.0, vmax=lim)
     nrows = len(models) + (1 if has_sa else 0)
@@ -687,11 +750,16 @@ def group_slot_heatmaps(se: eo.SlotErrors, activity: int) -> Figure:
     ylabels = [group_label(d) for d in range(n_groups)]
     im = None
     for r, model in enumerate(models):
-        for col, (key, stage) in enumerate(_model_keys(model)):
-            ax = axes[r, col]
+        if model.key_of("pre") is None:          # Pre の無い行（P07 γ > 0 など）：左を消し、目盛りを右と上へ移す
+            axes[r, 0].set_visible(False)
+            axes[r, 1].tick_params(labelleft=True)
+            if r > 0:
+                axes[r - 1, 0].tick_params(labelbottom=True)
+        for key, stage in model.keys:
+            ax = axes[r, mp.STAGES.index(stage)]
             im = ax.imshow(se.group[key][:, activity], cmap="RdBu_r", norm=norm, aspect="auto",
                            interpolation="nearest")
-            ax.set_title(f"{_model_title(model)} {ge.STAGE_LABELS[stage]}", fontsize=10, loc="left")
+            ax.set_title(f"{model.title} {ge.STAGE_LABELS[stage]}", fontsize=10, loc="left")
     if has_sa:
         ax = axes[-1, 0]
         im = ax.imshow(se.group["sa"][:, activity], cmap="RdBu_r", norm=norm, aspect="auto", interpolation="nearest")
@@ -707,7 +775,7 @@ def group_slot_heatmaps(se: eo.SlotErrors, activity: int) -> Figure:
         ax.grid(visible=False)
     if im is not None:
         fig.colorbar(im, ax=axes, shrink=0.3, label="生成 − A*（pt）")
-    fig.suptitle(f"群別の時刻別行動者率の誤差：{ge.ACT_JA[activity]}（赤 = 生成が多い、青 = 少ない）", fontsize=13)
+    fig.suptitle(f"群別の時刻別行動者率の誤差：{ge.ACT_JA[activity]}（赤 = 生成が多い、青 = 少ない）{title}", fontsize=13)
     return fig
 
 
@@ -762,7 +830,7 @@ def pre_fine_count_bars(chg: pd.DataFrame) -> Figure:
     return fig
 
 
-def pre_fine_heatmap(chg: pd.DataFrame, category: str) -> Figure:
+def pre_fine_heatmap(chg: pd.DataFrame, category: str, models: list[str] | None = None) -> Figure:
     """1 つの分類の指標 × モデルの Fine − Pre を色の表にする
 
     色 = 向きつきの相対変化 min(|Fine − Pre| ÷ |Pre − 理想|, 1)。理想は、小さいほど良い指標（lower・abs_lower）で 0、
@@ -776,13 +844,15 @@ def pre_fine_heatmap(chg: pd.DataFrame, category: str) -> Figure:
     Args:
         chg: eo.pre_fine_change の戻り値
         category: 分類（eo.CATEGORIES のどれか）
+        models: 列に並べるモデルの名前の順。None なら mp.ARMS の順（ge.MODEL_LABELS）
 
     Returns:
         Figure
     """
     sub = chg.loc[chg["分類"] == category]
     labels = [s.label for s in eo.METRICS if s.category == category and s.label in set(sub["指標"])]
-    models = [ge.MODEL_LABELS[m] for m in mp.ARMS if ge.MODEL_LABELS[m] in set(sub["モデル"])]
+    order = [ge.MODEL_LABELS[m] for m in mp.ARMS] if models is None else models
+    models = [m for m in order if m in set(sub["モデル"])]
     diff = sub.pivot(index="指標", columns="モデル", values="Fine − Pre").reindex(index=labels, columns=models)
     pre = sub.pivot(index="指標", columns="モデル", values="Pre-trained").reindex(index=labels, columns=models)
     kind = sub.pivot(index="指標", columns="モデル", values="向き").reindex(index=labels, columns=models)
