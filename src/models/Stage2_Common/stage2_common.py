@@ -13,6 +13,10 @@ Stage 1（各モデルの通常の学習、ATUS）で作った Pre-trained を�
     L_adv = 敵対的損失（任意）            ATUS の実データだけを real とする識別器の損失（P07、2026-12-06）。γ = 0（既定）なら
                                         足さず、計算・保存名・config は γ を入れる前と同じ。γ > 0 は adapter.uses_adversarial
                                         が True のモデルだけ。3 つの損失の勾配を別々に求め、ノルムと組ごとの cos を記録する
+    λ を固定せずに決める（任意）          P08 Gradient Norm Balancing（2026-12-08）。--gnb-alpha α > 0 なら毎 step
+                                        λ_t = α·‖g_agg‖ / (‖g_pre‖ + ε)（g_pre は L_reh の勾配）を移動平均・上下限で整えて使う
+                                        （LambdaBalancer・balance_and_add_grads）。GradNorm（Chen et al., ICML 2018）の
+                                        完全な再現ではなく、2 つの損失の勾配のノルムの比で λ を決める簡易方式
 
 モデルごとに違う部分は Stage2Adapter（モデルごとに 1 つ実装する）に閉じ込め、学習のループは全モデルで同じにする。
 
@@ -56,6 +60,9 @@ flowchart TD
     RH -- "ft.add_rehearsal_grad(params, settings.lam * l_reh)<br/>（γ > 0 なら add_loss_grads）" --> GRAD
     STR --> AV["adapter.adversarial_loss(b_cond, b_sched)<br/>l_adv（γ > 0 のときだけ）"]
     AV -- "add_loss_grads(params, settings.lam * l_reh, settings.gamma * l_adv)" --> GRAD
+    RH -- "gnb_alpha > 0（P08）" --> BG["balance_and_add_grads(params, scope_mask, l_reh, settings.gamma * l_adv, balancer, step)<br/>g_pre を取り scope のノルムを測る"]
+    BG --> BU["balancer.update(step, ‖g_agg‖, ‖g_pre‖)<br/>lam_raw = α‖g_agg‖/(‖g_pre‖+ε) → lam_ema → clip → lam"]
+    BU -- "θ.grad = g_agg + lam · g_pre (+ γ·g_adv)" --> GRAD
     GRAD --> OPT["clip_grad_norm_(params, settings.grad_clip) → optimizer.step()<br/>AdamW・学習率 1 つ"]
     OPT --> AD
     AD -- "settings.save_every ごと" --> SAVE["save_checkpoint(...)<br/>stage2_step{S}.pt・history.csv"]
@@ -80,6 +87,10 @@ flowchart TD
         --gamma V        敵対的損失の重み γ（既定 0 = 足さない）。0 より大きければ保存名に _gam{値} が付く。
                          adapter.uses_adversarial が True のモデル（P07 の advft_gan_adv など）だけで使える
         --steps N        更新回数（既定 1,000）
+        --gnb-alpha A    P08 Gradient Norm Balancing の目標の比 α（既定 0 = 使わず λ を --lam に固定）。保存名に _gnb{α}。
+                         --gnb-scope all / out / rnn（ノルムを測るパラメータ）、--gnb-eps、--gnb-min・--gnb-max・
+                         --no-gnb-clip（λ_t の上下限）、--gnb-ema（移動平均の β、0 でなし）、--gnb-every（決め直す間隔）、
+                         --gnb-warmup（最初の N step は λ = --lam）。既定と違うものだけ保存名に付く
         --agg-weight W   L_agg のセルの重み。none（既定、ω = 1）/ var（ω ∝ 1 / (V + σ₀²)、保存名に _wvar{σ₀}）
         --sigma0 V       --agg-weight var の下限 σ₀（比、既定 0.001 = 0.1 pt）
         --agg-rate R     Â の作り方。onehot（既定）/ prob（予測確率の群平均、保存名に _prate）。
@@ -98,7 +109,7 @@ flowchart TD
     outputs/checkpoints/{stem}/history.csv           1 更新ごとの記録（ckpt を保存するたびに書き直す）
     data/processed/aggregates/{stem}.csv             採点（GRU・LSTM の Stage 2 と同じ縦持ち）
     outputs/generated/{stem}_rates.npz               評価のプールの時刻別行動者率 (28, 12, 96)
-        {変種} = _lam{λ}[_steps{N}][_dsub{K}][_n{N}][_tau{τ}][_lr{値}][_wd{値}][_clip{値}][_val{K}][_gam{γ}][_wvar{σ₀}][_prate]_{device}
+        {変種} = _lam{λ}[_steps{N}][_dsub{K}][_n{N}][_tau{τ}][_lr{値}][_wd{値}][_clip{値}][_val{K}][_gam{γ}][_wvar{σ₀}][_prate][_gnb{α}[_gnb{scope}][_geps…][_gmin…][_gmax…][_gema…][_gevery…][_gwarm…][_gnoclip]]_{device}
         （λ と計算場所は常に、それ以外は既定と違うときだけ書く）
 """
 import argparse
@@ -205,6 +216,9 @@ RATES_DIR = REPO_ROOT / "outputs" / "generated"
 STEM_HEAD = "stage2_common"
 AGG_WEIGHTS: tuple[str, ...] = ("none", "var")       # L_agg のセルの重み ω（Stage2Settings.agg_weight）
 AGG_RATES: tuple[str, ...] = ("onehot", "prob")      # Â の作り方（Stage2Settings.agg_rate）
+GNB_SCOPES: tuple[str, ...] = ("all", "out", "rnn")  # GNB のノルムを測るパラメータ（Stage2Settings.gnb_scope）
+# GNB の scope ごとのパラメータ名の頭（Stage2Adapter.balance_parameters）。all は trainable_parameters() 全部
+GNB_SCOPE_PREFIXES: dict[str, tuple[str, ...]] = {"out": ("out_proj.",), "rnn": ("rnn.", "lstm.", "gru.")}
 
 
 # ============================================================
@@ -234,6 +248,18 @@ class Stage2Settings:
         agg_rate: Â の作り方。onehot は引いた硬い one-hot の群平均（既定）、prob は同じ履歴の上の予測確率
             softmax(logits) の群平均（期待値は同じで揺れが小さい。adapter.sample_relaxed_probs が要る）
         ★agg_weight・sigma0・agg_rate は既定のとき config にも保存名にも入れない（入れる前の ckpt と同じ名前・config）
+        gnb_alpha: Gradient Norm Balancing（P08、2026-12-08）の目標の比 α。0 なら使わない（既定、λ は lam に固定）。
+            > 0 なら λ_t = α·‖g_agg‖ / (‖g_pre‖ + ε) で毎 step 決め直す（LambdaBalancer）。lam は warmup 中の λ
+        gnb_scope: ‖g_agg‖・‖g_pre‖ を測るパラメータ。all（A 全体、既定）/ out（B 出力層）/ rnn（C 再帰の層）。
+            λ_t を掛けるのは scope によらず全パラメータの g_pre
+        gnb_eps: ゼロ除算を防ぐ ε
+        gnb_min: λ_t の下限（gnb_clip = True のとき）
+        gnb_max: λ_t の上限（gnb_clip = True のとき）
+        gnb_clip: λ_t を [gnb_min, gnb_max] に収めるか
+        gnb_ema: λ の移動平均の係数 β（λ̄ ← β·λ̄ + (1 − β)·λ_raw）。0 なら移動平均なし
+        gnb_every: λ を決め直す間隔（step）。間の step は前の値を保つ
+        gnb_warmup: 最初の gnb_warmup step は λ = lam に固定する（比と移動平均は測り続ける）
+        ★gnb_* は gnb_alpha = 0 のとき config にも保存名にも入れない。gnb_alpha = 0 で他の gnb_* を既定から変えると止める
     """
     steps: int = 1000
     d_sub: int = 7
@@ -250,12 +276,23 @@ class Stage2Settings:
     agg_weight: str = "none"
     sigma0: float = 1e-3
     agg_rate: str = "onehot"
+    gnb_alpha: float = 0.0
+    gnb_scope: str = "all"
+    gnb_eps: float = 1e-8
+    gnb_min: float = 1e-4
+    gnb_max: float = 10.0
+    gnb_clip: bool = True
+    gnb_ema: float = 0.9
+    gnb_every: int = 1
+    gnb_warmup: int = 0
 
     def __post_init__(self) -> None:
-        """agg_weight・agg_rate・sigma0 の値を確かめる
+        """agg_weight・agg_rate・sigma0・gnb_* の値を確かめる
 
         Raises:
-            ValueError: 未知の agg_weight・agg_rate のとき、sigma0 が正でないとき
+            ValueError: 未知の agg_weight・agg_rate・gnb_scope のとき、sigma0・gnb_eps が正でないとき、
+                gnb_alpha・gnb_min・gnb_warmup が負のとき、gnb_min > gnb_max のとき、gnb_ema が [0, 1) に無いとき、
+                gnb_every が 1 未満のとき、gnb_alpha = 0 で他の gnb_* を既定から変えたとき
         """
         if self.agg_weight not in AGG_WEIGHTS:
             raise ValueError(f"agg_weight は {AGG_WEIGHTS} のどれか: {self.agg_weight}")
@@ -263,6 +300,30 @@ class Stage2Settings:
             raise ValueError(f"agg_rate は {AGG_RATES} のどれか: {self.agg_rate}")
         if not self.sigma0 > 0:
             raise ValueError(f"sigma0 は正: {self.sigma0}")
+        if self.gnb_scope not in GNB_SCOPES:
+            raise ValueError(f"gnb_scope は {GNB_SCOPES} のどれか: {self.gnb_scope}")
+        if self.gnb_alpha < 0:
+            raise ValueError(f"gnb_alpha は 0 以上: {self.gnb_alpha}")
+        if not self.gnb_eps > 0:
+            raise ValueError(f"gnb_eps は正: {self.gnb_eps}")
+        if self.gnb_min < 0 or self.gnb_min > self.gnb_max:
+            raise ValueError(f"0 ≤ gnb_min ≤ gnb_max にする: {self.gnb_min}, {self.gnb_max}")
+        if not 0 <= self.gnb_ema < 1:
+            raise ValueError(f"gnb_ema は [0, 1): {self.gnb_ema}")
+        if self.gnb_every < 1:
+            raise ValueError(f"gnb_every は 1 以上: {self.gnb_every}")
+        if self.gnb_warmup < 0:
+            raise ValueError(f"gnb_warmup は 0 以上: {self.gnb_warmup}")
+        if self.gnb_alpha == 0:
+            changed = [f.name for f in dataclasses.fields(self)
+                       if f.name.startswith("gnb_") and f.name != "gnb_alpha" and getattr(self, f.name) != f.default]
+            if changed:
+                raise ValueError(f"gnb_alpha = 0（GNB を使わない）なのに {changed} を既定から変えている")
+
+    @property
+    def uses_gnb(self) -> bool:
+        """Gradient Norm Balancing を使うか（gnb_alpha > 0）"""
+        return self.gnb_alpha > 0
 
     def variant_tag(self, device: str) -> str:
         """保存名の変種の印（例: _lam0.01_cpu、_lam0.003_steps300_cpu）
@@ -293,6 +354,17 @@ class Stage2Settings:
             tag += f"_wvar{self.sigma0:g}"
         if self.agg_rate == "prob":
             tag += "_prate"
+        if self.uses_gnb:
+            tag += f"_gnb{self.gnb_alpha:g}"
+            if self.gnb_scope != default.gnb_scope:
+                tag += f"_gnb{self.gnb_scope}"
+            for field, label in (("gnb_eps", "geps"), ("gnb_min", "gmin"), ("gnb_max", "gmax"), ("gnb_ema", "gema"),
+                                 ("gnb_every", "gevery"), ("gnb_warmup", "gwarm")):
+                value = getattr(self, field)
+                if value != getattr(default, field):
+                    tag += f"_{label}{value:g}"
+            if not self.gnb_clip:
+                tag += "_gnoclip"
         return f"{tag}_{device}"
 
 
@@ -388,6 +460,35 @@ class Stage2Adapter(ABC):
     def trainable_parameters(self) -> list[nn.Parameter]:
         """Stage 2 で更新するパラメータ。既定は Stage 1 で学習したもの全部（= model の全パラメータ）"""
         return list(self.model.parameters())
+
+    def balance_parameters(self, scope: str) -> list[nn.Parameter]:
+        """Gradient Norm Balancing（P08）で ‖g_agg‖・‖g_pre‖ を測るパラメータ
+
+        Note:
+            1. all は trainable_parameters() 全部。out・rnn は model.named_parameters() の名前の頭
+               GNB_SCOPE_PREFIXES で選ぶ（out_proj.* / rnn.*・lstm.*・gru.*）。trainable_parameters() に無いものは除く
+            2. P07 の adapter は model が生成器だけなので、識別器のパラメータは入らない
+
+        Args:
+            scope: GNB_SCOPES のどれか
+
+        Returns:
+            パラメータの list（trainable_parameters() の部分集合）
+
+        Raises:
+            ValueError: 未知の scope のとき、該当するパラメータが無いとき
+        """
+        if scope not in GNB_SCOPES:
+            raise ValueError(f"scope は {GNB_SCOPES} のどれか: {scope}")
+        trainable = self.trainable_parameters()
+        if scope == "all":
+            return trainable
+        ids = {id(p) for p in trainable}
+        picked = [p for n, p in self.model.named_parameters()
+                  if n.startswith(GNB_SCOPE_PREFIXES[scope]) and id(p) in ids]
+        if not picked:
+            raise ValueError(f"{self.name} に scope = {scope} のパラメータ（{GNB_SCOPE_PREFIXES[scope]}）が無い")
+        return picked
 
     def auxiliary_step(self, next_batch: Callable[[], Batch]) -> dict[str, float]:
         """生成器の更新の前に、モデル固有の更新をする（WGAN-GP の critic など）。既定は何もしない
@@ -723,11 +824,176 @@ def add_loss_grads(params: list[nn.Parameter], rehearsal_loss: torch.Tensor,
             "tug_cos": cos("agg", "pre"), "tug_ratio": ratio("pre"), "adv_ratio": ratio("adv")}
 
 
+class LambdaBalancer:
+    """Gradient Norm Balancing（P08、2026-12-08）の λ_t を決める
+
+    λ_raw = α·‖g_agg‖ / (‖g_pre‖ + ε)（ノルムは scope のパラメータだけで測る）。λ_t·‖g_pre‖ ≈ α·‖g_agg‖ を狙う。
+    Chen et al.（2018）の GradNorm（ICML 2018、学習の進み具合で重みを学習する）の完全な再現ではなく、
+    2 つの損失の勾配のノルムの比で λ を決める簡易方式。
+
+    Note:
+        1. 決め直す step（step − 1 が every の倍数）で、移動平均 λ̄ ← β·λ̄ + (1 − β)·λ_raw（初回は λ̄ = λ_raw）、
+           保持する値 λ_hold = clip(λ̄, λ_min, λ_max)（clip = False なら λ̄ のまま）。間の step は λ_hold を保つ
+        2. 使う λ_t は、step ≤ warmup なら settings.lam、それ以外は λ_hold
+        3. 状態（λ̄・λ_hold）は history の最後の行の lam_ema・lam_hold から戻す（ckpt の形式は変えない）
+
+    Attributes:
+        settings: Stage 2 の設定（gnb_alpha > 0）
+        ema: 移動平均 λ̄（まだ 1 度も決めていなければ None）
+        hold: 保持している λ_hold（同上）
+    """
+
+    def __init__(self, settings: Stage2Settings) -> None:
+        """
+        Args:
+            settings: Stage 2 の設定
+
+        Raises:
+            ValueError: settings.gnb_alpha が 0 のとき
+        """
+        if not settings.uses_gnb:
+            raise ValueError("gnb_alpha = 0 では LambdaBalancer を作らない")
+        self.settings = settings
+        self.ema: float | None = None
+        self.hold: float | None = None
+
+    def raw(self, norm_agg: float, norm_pre: float) -> float:
+        """λ_raw = α·‖g_agg‖ / (‖g_pre‖ + ε)"""
+        return self.settings.gnb_alpha * norm_agg / (norm_pre + self.settings.gnb_eps)
+
+    def update(self, step: int, norm_agg: float, norm_pre: float) -> dict[str, float]:
+        """1 step 分の λ_t を決める
+
+        Args:
+            step: いまの step（1 から）
+            norm_agg: scope の ‖g_agg‖
+            norm_pre: scope の ‖g_pre‖（λ を掛ける前）
+
+        Returns:
+            lam_raw（λ_raw）、lam_ema（λ̄）、lam_hold（λ_hold）、lam（使う λ_t）、gnb_updated（決め直したら 1）
+        """
+        s = self.settings
+        lam_raw = self.raw(norm_agg, norm_pre)
+        updated = self.ema is None or (step - 1) % s.gnb_every == 0
+        if updated:
+            self.ema = lam_raw if self.ema is None else s.gnb_ema * self.ema + (1 - s.gnb_ema) * lam_raw
+            self.hold = min(max(self.ema, s.gnb_min), s.gnb_max) if s.gnb_clip else self.ema
+        assert self.ema is not None and self.hold is not None
+        lam = s.lam if step <= s.gnb_warmup else self.hold
+        return {"lam_raw": lam_raw, "lam_ema": self.ema, "lam_hold": self.hold, "lam": lam,
+                "gnb_updated": float(updated)}
+
+    def load_history(self, history: list[dict[str, float]]) -> None:
+        """再開のときに、history の最後の行から λ̄・λ_hold を戻す（history が空なら何もしない）
+
+        Raises:
+            ValueError: history の最後の行に lam_ema・lam_hold が無いとき（GNB なしの run の記録）
+        """
+        if not history:
+            return
+        last = history[-1]
+        if "lam_ema" not in last or "lam_hold" not in last:
+            raise ValueError("history に lam_ema・lam_hold が無い（GNB なしで回した ckpt）")
+        self.ema, self.hold = float(last["lam_ema"]), float(last["lam_hold"])
+
+
+def balance_and_add_grads(params: list[nn.Parameter], scope_mask: list[bool], rehearsal_loss: torch.Tensor,
+                          adversarial_loss: torch.Tensor | None, balancer: LambdaBalancer,
+                          step: int) -> dict[str, float]:
+    """集計側の勾配 g_agg が θ.grad に載った状態で、λ_t を決めて θ.grad = g_agg + λ_t·g_pre (+ γ·g_adv) にする
+
+    Note:
+        1. rehearsal_loss は λ を掛ける前の L_reh。g_pre を取ってから、scope のノルムで λ_t（float、勾配は流れない）を
+           決めて掛ける。逆伝播は L_reh・L_adv で 1 回ずつ（GNB なしと同じ回数）
+        2. 勾配は θ.grad から退避して別々に持つので、optimizer の勾配を上書きしない。None の勾配は 0 として扱う
+        3. 記録の tug_cos・tug_ratio・gnorm_pre は、既存の ft.add_rehearsal_grad・add_loss_grads と同じ定義
+           （全パラメータの cos(g_agg, λ_t·g_pre)、‖λ_t·g_pre‖ / ‖g_agg‖、‖λ_t·g_pre‖）。gnb_ratio_raw・cos_scope は
+           scope のパラメータだけで測った ‖g_pre‖ / ‖g_agg‖（λ を掛ける前）と cos(g_agg, g_pre)
+
+    Args:
+        params: optimizer の全パラメータ（param_groups の順）
+        scope_mask: params と同じ長さ。True のパラメータでノルムを測る
+        rehearsal_loss: L_reh（λ を掛ける前）。backward できるスカラー
+        adversarial_loss: γ·L_adv（P07）。None なら足さない
+        balancer: λ_t の状態
+        step: いまの step（1 から）
+
+    Returns:
+        balancer.update の記録、gnorm_agg・gnorm_pre_raw（全パラメータ、λ を掛ける前）・gnorm_pre（掛けた後）、
+        gnorm_agg_scope・gnorm_pre_scope、gnb_ratio_raw、cos_scope、tug_cos、tug_ratio。
+        adversarial_loss があれば gnorm_adv・cos_agg_adv・cos_pre_adv・adv_ratio・cos_agg_pre も
+
+    Raises:
+        ValueError: scope_mask の長さが params と違うとき、scope_mask がすべて False のとき
+    """
+    if len(scope_mask) != len(params):
+        raise ValueError(f"scope_mask の長さ {len(scope_mask)} が params の数 {len(params)} と違う")
+    if not any(scope_mask):
+        raise ValueError("scope_mask がすべて False")
+
+    def take() -> list[torch.Tensor | None]:
+        grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
+        for p in params:
+            p.grad = None
+        return grads
+
+    g_agg = take()
+    rehearsal_loss.backward()
+    g_pre = take()
+    g_adv: list[torch.Tensor | None] | None = None
+    if adversarial_loss is not None:
+        adversarial_loss.backward()
+        g_adv = take()
+
+    def f64(grads: list[torch.Tensor | None]) -> list[torch.Tensor | None]:
+        return [None if g is None else g.detach().cpu().double().flatten() for g in grads]
+
+    vecs = {"agg": f64(g_agg), "pre": f64(g_pre)}
+    if g_adv is not None:
+        vecs["adv"] = f64(g_adv)
+
+    def dot(a: str, b: str, mask: list[bool] | None = None) -> float:
+        return sum(float((x * y).sum()) for i, (x, y) in enumerate(zip(vecs[a], vecs[b]))
+                   if x is not None and y is not None and (mask is None or mask[i]))
+
+    norm = {k: math.sqrt(dot(k, k)) for k in vecs}
+    sn_agg, sn_pre = math.sqrt(dot("agg", "agg", scope_mask)), math.sqrt(dot("pre", "pre", scope_mask))
+    rec = balancer.update(step, sn_agg, sn_pre)
+    lam = rec["lam"]
+
+    # θ.grad = g_agg + λ_t·g_pre (+ γ·g_adv)
+    for i, p in enumerate(params):
+        parts = [g_agg[i], None if g_pre[i] is None else g_pre[i] * lam, None if g_adv is None else g_adv[i]]
+        present = [g for g in parts if g is not None]
+        if present:
+            total = present[0]
+            for g in present[1:]:
+                total = total + g
+            p.grad = total
+
+    def cos(a: str, b: str) -> float:
+        return dot(a, b) / (norm[a] * norm[b]) if norm[a] > 0 and norm[b] > 0 else 0.0
+
+    sdot = dot("agg", "pre", scope_mask)
+    out = {**rec, "gnorm_agg": norm["agg"], "gnorm_pre_raw": norm["pre"], "gnorm_pre": lam * norm["pre"],
+           "gnorm_agg_scope": sn_agg, "gnorm_pre_scope": sn_pre,
+           "gnb_ratio_raw": sn_pre / sn_agg if sn_agg > 0 else math.inf,
+           "cos_scope": sdot / (sn_agg * sn_pre) if sn_agg > 0 and sn_pre > 0 else 0.0,
+           "tug_cos": cos("agg", "pre"),
+           "tug_ratio": lam * norm["pre"] / norm["agg"] if norm["agg"] > 0 else math.inf}
+    if g_adv is not None:
+        out.update({"gnorm_adv": norm["adv"], "cos_agg_pre": cos("agg", "pre"), "cos_agg_adv": cos("agg", "adv"),
+                    "cos_pre_adv": cos("pre", "adv"),
+                    "adv_ratio": norm["adv"] / norm["agg"] if norm["agg"] > 0 else math.inf})
+    return out
+
+
 def settings_config(settings: Stage2Settings) -> dict[str, Any]:
     """ckpt の config に書く Stage 2 の設定。既定のままの項目は入れない（入れる前の ckpt と同じ config）
 
     Note:
-        γ = 0 なら gamma、agg_weight = none なら agg_weight と sigma0、agg_rate = onehot なら agg_rate を除く
+        γ = 0 なら gamma、agg_weight = none なら agg_weight と sigma0、agg_rate = onehot なら agg_rate、
+        gnb_alpha = 0 なら gnb_* をすべて除く
     """
     d = dataclasses.asdict(settings)
     if settings.gamma == 0:
@@ -736,6 +1002,9 @@ def settings_config(settings: Stage2Settings) -> dict[str, Any]:
         del d["agg_weight"], d["sigma0"]
     if settings.agg_rate == "onehot":
         del d["agg_rate"]
+    if not settings.uses_gnb:
+        for k in [k for k in d if k.startswith("gnb_")]:
+            del d[k]
     return d
 
 
@@ -781,6 +1050,8 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
         4. 1 更新の中の順序（乱数の消費の順序）は LSTM_Aggregate/stage2_agg.py の train_stage2 と同じ
         5. γ > 0 なら、リハーサルの後で同じミニバッチの L_adv を計算し、add_loss_grads で 3 つの勾配を足す。
            γ = 0 なら L_adv を計算せず、これまでと同じ計算をする
+        6. gnb_alpha > 0（P08）なら、λ を掛けない L_reh を balance_and_add_grads に渡し、λ_t を毎 step 決める
+           （γ は固定のまま併用できる）。記録の lam は使った λ_t。gnb_alpha = 0 なら 1〜5 のとおりで、これまでと同じ計算
 
     Args:
         adapter: Pre-trained を載せた adapter（学習するデバイスに載せたもの）
@@ -826,6 +1097,12 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
     grid = torch.as_tensor(sm.cond_grid(), dtype=torch.long, device=dev)     # (28, 3)
     params = adapter.trainable_parameters()
     optimizer = torch.optim.AdamW(params, lr=settings.lr, weight_decay=settings.weight_decay)
+    balancer: LambdaBalancer | None = None
+    scope_mask: list[bool] = []
+    if settings.uses_gnb:
+        balancer = LambdaBalancer(settings)
+        scope_ids = {id(p) for p in adapter.balance_parameters(settings.gnb_scope)}
+        scope_mask = [id(p) in scope_ids for p in params]
 
     train_part, val_part = gm.load_split(adapter.data_arm)
     stream = RehearsalStream(gm.make_loader(train_part, shuffle=True))
@@ -837,10 +1114,17 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
     start, history = 0, []
     if latest is not None:
         start, history = load_checkpoint(latest, adapter, optimizer, rng, gumbel, stream, config)
+        if balancer is not None:
+            balancer.load_history(history)
         print(f"[stage2] {latest} から再開（step {start} まで完了）", flush=True)
     print(f"[stage2] model={adapter.name} steps={settings.steps} d_sub={settings.d_sub} n={settings.n} "
           f"lam={settings.lam:g} tau={settings.tau:g} lr={settings.lr:g} wd={settings.weight_decay:g} "
           f"teacher_groups={len(teacher_groups)}/28 device={dev} threads={torch.get_num_threads()}", flush=True)
+    if settings.uses_gnb:
+        print(f"[stage2] GNB alpha={settings.gnb_alpha:g} scope={settings.gnb_scope} "
+              f"({sum(scope_mask)}/{len(params)} tensors) eps={settings.gnb_eps:g} "
+              f"clip={'[' + f'{settings.gnb_min:g}, {settings.gnb_max:g}' + ']' if settings.gnb_clip else 'off'} "
+              f"ema={settings.gnb_ema:g} every={settings.gnb_every} warmup={settings.gnb_warmup}", flush=True)
 
     for step in range(start + 1, settings.steps + 1):
         t0 = time.perf_counter()
@@ -868,22 +1152,29 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
         b_cond, b_sched, b_weight = stream.next_batch()
         l_reh = adapter.rehearsal_loss(b_cond.to(dev), b_sched.to(dev), b_weight.to(dev))
         adv_log: dict[str, float] = {}
+        l_adv: torch.Tensor | None = None
         if settings.gamma > 0:
             # ---- 敵対的損失（P07）: 同じ ATUS のミニバッチの条件で生成し、ATUS の実データだけを real とする ----
             l_adv, adv_extra = adapter.adversarial_loss(b_cond.to(dev), b_sched.to(dev))
+            adv_log = {"L_adv": float(l_adv.detach()), "gamma": settings.gamma, **adv_extra}
+        if balancer is not None:
+            # ---- P08: λ を掛けない L_reh の勾配から λ_t を決める（γ は固定） ----
+            tug = balance_and_add_grads(params, scope_mask, l_reh,
+                                        None if l_adv is None else settings.gamma * l_adv, balancer, step)
+        elif l_adv is not None:
             tug = add_loss_grads(params, settings.lam * l_reh, settings.gamma * l_adv)
-            adv_log = {"L_adv": float(l_adv.detach()), "gamma": settings.gamma,
-                       "L_G": float(l_agg.detach() + settings.lam * l_reh.detach() + settings.gamma * l_adv.detach()),
-                       **adv_extra}
         else:
             tug = ft.add_rehearsal_grad(params, settings.lam * l_reh)
+        lam_t = float(tug["lam"]) if balancer is not None else settings.lam
+        if l_adv is not None:
+            adv_log["L_G"] = float(l_agg.detach() + lam_t * l_reh.detach() + settings.gamma * l_adv.detach())
         total_gnorm = grad_norm(params)
         clip_norm = float(nn.utils.clip_grad_norm_(params, settings.grad_clip))
         optimizer.step()
 
         with torch.no_grad():
             log: dict[str, float] = {"step": step, "L_agg": float(l_agg.detach()), "L_reh": float(l_reh.detach()),
-                                     "lam": settings.lam, "rate_mae": float((a_hat - a_star).abs().mean()),
+                                     "lam": lam_t, "rate_mae": float((a_hat - a_star).abs().mean()),
                                      "rate_mse": float(((a_hat - a_star) ** 2).mean()),
                                      "rate_mse_onehot": float(((a_hat_onehot - a_star) ** 2).mean()),
                                      "clip_norm": clip_norm,
@@ -899,7 +1190,8 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
                             f"adv_ratio={log['adv_ratio']:.2f}")
             print(f"  step {step:4d}/{settings.steps}  L_agg={log['L_agg']:+.6f}  rate_mse={log['rate_mse']:.6f}  "
                   f"L_reh={log['L_reh']:.5f}{val_txt}  |g_agg|={agg_gnorm:.1e}  tug_cos={log['tug_cos']:+.3f}  "
-                  f"tug_ratio={log['tug_ratio']:.2f}  clip={clip_norm:.2f}  {log['sec']:.1f}s", flush=True)
+                  f"tug_ratio={log['tug_ratio']:.2f}  lam={lam_t:.2e}  clip={clip_norm:.2f}  {log['sec']:.1f}s",
+                  flush=True)
         if out_dir is not None and (step % settings.save_every == 0 or step == settings.steps):
             save_checkpoint(ck.ckpt_path(out_dir, step), adapter, optimizer, step, config, rng, gumbel, stream,
                             history)
@@ -1014,6 +1306,8 @@ def run(name: str, seed: int, zero_shot: bool, device: str, settings: Stage2Sett
                             "n_per_group": EVAL_N, "pool_seed": EVAL_SEED, "device": device}
     if settings.gamma > 0 and not zero_shot:
         base["gamma"] = settings.gamma
+    if settings.uses_gnb and not zero_shot:
+        base["gnb_alpha"] = settings.gnb_alpha
     rows, rates = evaluate(adapter, tgt, {"all": every}, base)
     out = csv_path(adapter, variant, seed, run_)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1059,6 +1353,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="--agg-weight var の下限 σ₀（比、既定 0.001 = 0.1 pt）")
     ap.add_argument("--agg-rate", choices=AGG_RATES, default=Stage2Settings.agg_rate,
                     help="Â の作り方。onehot = 引いた one-hot、prob = 予測確率（保存名に _prate）")
+    d = Stage2Settings()
+    ap.add_argument("--gnb-alpha", type=float, default=d.gnb_alpha,
+                    help="Gradient Norm Balancing の目標の比 α（既定 0 = 使わない。保存名に _gnb{α}）")
+    ap.add_argument("--gnb-scope", choices=GNB_SCOPES, default=d.gnb_scope,
+                    help="ノルムを測るパラメータ。all = 全体、out = 出力層、rnn = 再帰の層")
+    ap.add_argument("--gnb-eps", type=float, default=d.gnb_eps, help="ゼロ除算を防ぐ ε")
+    ap.add_argument("--gnb-min", type=float, default=d.gnb_min, help="λ_t の下限")
+    ap.add_argument("--gnb-max", type=float, default=d.gnb_max, help="λ_t の上限")
+    ap.add_argument("--no-gnb-clip", action="store_true", help="λ_t を [gnb-min, gnb-max] に収めない")
+    ap.add_argument("--gnb-ema", type=float, default=d.gnb_ema, help="λ の移動平均の係数 β（0 = 移動平均なし）")
+    ap.add_argument("--gnb-every", type=int, default=d.gnb_every, help="λ を決め直す間隔（step）")
+    ap.add_argument("--gnb-warmup", type=int, default=d.gnb_warmup, help="最初の N step は λ = --lam に固定する")
     ap.add_argument("--resume", action="store_true", help="保存済みの最新の ckpt から続ける")
     ap.add_argument("--device", choices=DEVICES, default="cpu")
     ap.add_argument("--threads", type=int, default=0, help="CPU の計算のスレッド数。0 なら torch の既定")
@@ -1076,7 +1382,10 @@ def settings_from_args(args: argparse.Namespace) -> Stage2Settings:
         Stage 2 の設定
     """
     return Stage2Settings(lam=args.lam, steps=args.steps, lr=args.lr, gamma=args.gamma, agg_weight=args.agg_weight,
-                          sigma0=args.sigma0, agg_rate=args.agg_rate)
+                          sigma0=args.sigma0, agg_rate=args.agg_rate, gnb_alpha=args.gnb_alpha,
+                          gnb_scope=args.gnb_scope, gnb_eps=args.gnb_eps, gnb_min=args.gnb_min,
+                          gnb_max=args.gnb_max, gnb_clip=not args.no_gnb_clip, gnb_ema=args.gnb_ema,
+                          gnb_every=args.gnb_every, gnb_warmup=args.gnb_warmup)
 
 
 def main() -> None:
@@ -1095,12 +1404,16 @@ def main() -> None:
         ap.error(f"--gamma は 0 以上: {args.gamma}")
     if args.sigma0 <= 0:
         ap.error(f"--sigma0 は正の値: {args.sigma0}")
+    try:
+        settings = settings_from_args(args)
+    except ValueError as e:
+        ap.error(str(e))
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     if args.smoke:
         smoke(args.model, args.device)
         return
-    run(args.model, args.seed, args.zero_shot, args.device, settings_from_args(args), args.resume)
+    run(args.model, args.seed, args.zero_shot, args.device, settings, args.resume)
 
 
 if __name__ == "__main__":
