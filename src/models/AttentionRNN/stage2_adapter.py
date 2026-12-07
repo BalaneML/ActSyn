@@ -6,6 +6,7 @@ P06 Attention RNN を共通の Stage 2（src/models/Stage2_Common/stage2_common.
 LSTM・GRU の adapter（LSTM_Aggregate/stage2_adapter.py）と同じ関数で、L_fine = L_agg + λ·L_pretraining を回す。
 
     sample_relaxed = s2.sample_soft（96 スロットを順に straight-through Gumbel で引く。注意の keys にも勾配が通る）
+    sample_relaxed_probs = 同じ標本と softmax(logits)（--agg-rate prob 用、2026-12-07）
     rehearsal_loss = lm.batch_loss（teacher forcing の交差エントロピー、重みなし。Stage 1 と同じ損失）
     group_pool     = lm.group_pool（評価のプール。温度 1 の祖先サンプリング）
 
@@ -20,6 +21,7 @@ flowchart LR
     B["build(name, seed, device)"] --> L["am.load_model(am.ckpt_path(config_of(name), seed))"]
     L --> A["AttentionAdapter(name, model, seed)"]
     A -- "sample_relaxed" --> S["s2.sample_soft(model, cond_idx, generator, tau, 0)<br/>y (B, 12, 96)"]
+    A -- "sample_relaxed_probs" --> SP["s2.sample_soft(...) の y と softmax(logits)<br/>(y, probs) どちらも (B, 12, 96)"]
     A -- "rehearsal_loss" --> R["lm.batch_loss(model, cond_idx, sched, weight)"]
     A -- "group_pool" --> G["lm.group_pool(model, n_per_group, seed)"]
 ```
@@ -102,6 +104,16 @@ class AttentionAdapter(s2c.Stage2Adapter):
         """96 スロットを順に引く。勾配は再帰の層の状態と注意の keys の両方を通る"""
         y, _, _ = s2.sample_soft(self.model, cond_idx, generator, tau, BPTT)
         return y
+
+    def sample_relaxed_probs(self, cond_idx: torch.Tensor, generator: torch.Generator,
+                             tau: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """sample_relaxed と同じ標本と、その履歴の上の予測確率 softmax(logits)（agg_rate = prob 用）
+
+        Returns:
+            (y (B, 12, 96), probs (B, 12, 96))。probs の勾配は logits と、それまでに引いた履歴の両方を通る
+        """
+        y, _, logits = s2.sample_soft(self.model, cond_idx, generator, tau, BPTT)      # logits (B, 96, 12)
+        return y, torch.softmax(logits, dim=-1).permute(0, 2, 1)
 
     def rehearsal_loss(self, cond_idx: torch.Tensor, sched: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """teacher forcing の交差エントロピー（重みなし、1 スロットあたりの nats）"""

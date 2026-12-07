@@ -7,6 +7,8 @@ Stage 1（各モデルの通常の学習、ATUS）で作った Pre-trained を�
 
     L = L_agg + λ · L_reh [+ γ · L_adv]
     L_agg = mean ω (Â − A*)²            生成した 1 日の硬い one-hot y を群ごとに平均した Â と、日本の教師 A* の素の MSE（ω = 1）
+                                        ★--agg-weight var で ω ∝ 1 / (V + σ₀²)（教師の標本誤差の分散 V で割る）、
+                                          --agg-rate prob で Â = 同じ履歴の上の予測確率の群平均（2026-12-07）
     L_reh = Stage 1 と同じ損失            ATUS の学習分割のミニバッチ（重みなし）
     L_adv = 敵対的損失（任意）            ATUS の実データだけを real とする識別器の損失（P07、2026-12-06）。γ = 0（既定）なら
                                         足さず、計算・保存名・config は γ を入れる前と同じ。γ > 0 は adapter.uses_adversarial
@@ -42,10 +44,12 @@ flowchart TD
     LA0["load_adapter(name, seed, device)<br/>Pre-trained を載せた adapter"] --> AD["adapter.model"]
     RNG["rng（numpy）"] --> DP["d_pick_t (d_sub,)"]
     DP --> CD["cond = grid[d_pick_t].repeat_interleave(settings.n)<br/>(d_sub·n, 3)"]
-    CD --> SR["adapter.sample_relaxed(cond, gumbel, settings.tau)<br/>y (d_sub·n, 12, 96)"]
+    CD --> SR["adapter.sample_relaxed(cond, gumbel, settings.tau)<br/>y (d_sub·n, 12, 96)<br/>（agg_rate = prob なら sample_relaxed_probs → y, probs）"]
     AD --> SR
-    SR --> GR["sl.group_rates(y, settings.n)<br/>a_hat (d_sub, 12, 96)"]
+    SR --> GR["sl.group_rates(y か probs, settings.n)<br/>a_hat (d_sub, 12, 96)"]
     AST["a_star_all[d_pick_t]<br/>a_star (d_sub, 12, 96)"] --> LG
+    VW["omega_all (28, 12, 96)<br/>none: 1、var: variance_weights(tgt, settings.sigma0)"] --> OM["omega_all[d_pick_t]<br/>omega"]
+    OM --> LG
     GR --> LG["sl.agg_mse_from_rates(a_hat, a_star, omega)<br/>l_agg"]
     LG -- "l_agg.backward()" --> GRAD["θ.grad = g_agg"]
     STR["stream.next_batch()<br/>(b_cond, b_sched, b_weight)"] --> RH["adapter.rehearsal_loss(b_cond, b_sched, b_weight)<br/>l_reh"]
@@ -76,6 +80,10 @@ flowchart TD
         --gamma V        敵対的損失の重み γ（既定 0 = 足さない）。0 より大きければ保存名に _gam{値} が付く。
                          adapter.uses_adversarial が True のモデル（P07 の advft_gan_adv など）だけで使える
         --steps N        更新回数（既定 1,000）
+        --agg-weight W   L_agg のセルの重み。none（既定、ω = 1）/ var（ω ∝ 1 / (V + σ₀²)、保存名に _wvar{σ₀}）
+        --sigma0 V       --agg-weight var の下限 σ₀（比、既定 0.001 = 0.1 pt）
+        --agg-rate R     Â の作り方。onehot（既定）/ prob（予測確率の群平均、保存名に _prate）。
+                         adapter が sample_relaxed_probs を実装しているモデル（lstm・gru_minimal・attn_*）だけ
         --lr V           学習率（既定 1e-3）。既定と違えば保存名に _lr{値} が付く。
                          ★約束事では全モデル 1e-3。DDPM（幅 32）だけ 1e-4 にした（2026-11-01、ユーザー決定）。
                          新しく作る AdamW の 1 回目の更新で、1e-3 だと Pre-trained が崩れるため
@@ -90,7 +98,7 @@ flowchart TD
     outputs/checkpoints/{stem}/history.csv           1 更新ごとの記録（ckpt を保存するたびに書き直す）
     data/processed/aggregates/{stem}.csv             採点（GRU・LSTM の Stage 2 と同じ縦持ち）
     outputs/generated/{stem}_rates.npz               評価のプールの時刻別行動者率 (28, 12, 96)
-        {変種} = _lam{λ}[_steps{N}][_dsub{K}][_n{N}][_tau{τ}][_lr{値}][_wd{値}][_clip{値}][_val{K}][_gam{γ}]_{device}
+        {変種} = _lam{λ}[_steps{N}][_dsub{K}][_n{N}][_tau{τ}][_lr{値}][_wd{値}][_clip{値}][_val{K}][_gam{γ}][_wvar{σ₀}][_prate]_{device}
         （λ と計算場所は常に、それ以外は既定と違うときだけ書く）
 """
 import argparse
@@ -195,6 +203,8 @@ CKPT_ROOT = REPO_ROOT / "outputs" / "checkpoints"
 OUT_DIR = REPO_ROOT / "data" / "processed" / "aggregates"
 RATES_DIR = REPO_ROOT / "outputs" / "generated"
 STEM_HEAD = "stage2_common"
+AGG_WEIGHTS: tuple[str, ...] = ("none", "var")       # L_agg のセルの重み ω（Stage2Settings.agg_weight）
+AGG_RATES: tuple[str, ...] = ("onehot", "prob")      # Â の作り方（Stage2Settings.agg_rate）
 
 
 # ============================================================
@@ -218,6 +228,12 @@ class Stage2Settings:
         log_every: 標準出力に 1 行書く間隔（結果には効かない）
         gamma: 敵対的損失の重み γ。0 なら足さない（既定）。★0 のときは config にも保存名にも入れない
             （γ を入れる前の ckpt から再開でき、保存名も変わらない）
+        agg_weight: L_agg のセルの重み ω。none は ω = 1（素の MSE、既定）、var は ω ∝ 1 / (V + σ₀²)
+            （V は教師の標本誤差の分散 tgt["group_rates_var"]。variance_weights、2026-12-07）
+        sigma0: agg_weight = var の下限 σ₀（比。0.001 = 0.1 pt）。V = 0 のセル（A* = 0）の重みを有限にする
+        agg_rate: Â の作り方。onehot は引いた硬い one-hot の群平均（既定）、prob は同じ履歴の上の予測確率
+            softmax(logits) の群平均（期待値は同じで揺れが小さい。adapter.sample_relaxed_probs が要る）
+        ★agg_weight・sigma0・agg_rate は既定のとき config にも保存名にも入れない（入れる前の ckpt と同じ名前・config）
     """
     steps: int = 1000
     d_sub: int = 7
@@ -231,6 +247,22 @@ class Stage2Settings:
     save_every: int = 25
     log_every: int = 10
     gamma: float = 0.0
+    agg_weight: str = "none"
+    sigma0: float = 1e-3
+    agg_rate: str = "onehot"
+
+    def __post_init__(self) -> None:
+        """agg_weight・agg_rate・sigma0 の値を確かめる
+
+        Raises:
+            ValueError: 未知の agg_weight・agg_rate のとき、sigma0 が正でないとき
+        """
+        if self.agg_weight not in AGG_WEIGHTS:
+            raise ValueError(f"agg_weight は {AGG_WEIGHTS} のどれか: {self.agg_weight}")
+        if self.agg_rate not in AGG_RATES:
+            raise ValueError(f"agg_rate は {AGG_RATES} のどれか: {self.agg_rate}")
+        if not self.sigma0 > 0:
+            raise ValueError(f"sigma0 は正: {self.sigma0}")
 
     def variant_tag(self, device: str) -> str:
         """保存名の変種の印（例: _lam0.01_cpu、_lam0.003_steps300_cpu）
@@ -257,6 +289,10 @@ class Stage2Settings:
             value = getattr(self, field)
             if value != getattr(default, field):
                 tag += f"_{label}{value:g}"
+        if self.agg_weight == "var":
+            tag += f"_wvar{self.sigma0:g}"
+        if self.agg_rate == "prob":
+            tag += "_prate"
         return f"{tag}_{device}"
 
 
@@ -296,6 +332,29 @@ class Stage2Adapter(ABC):
         Returns:
             y: 勾配の通る one-hot, (B, NUM_ACT, NUM_SLOTS)
         """
+
+    def sample_relaxed_probs(self, cond_idx: torch.Tensor, generator: torch.Generator,
+                             tau: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """sample_relaxed と同じ標本と、その履歴の上の各スロットの予測確率を返す（agg_rate = prob 用）
+
+        Note:
+            1. 乱数の消費は sample_relaxed と同じ（同じ generator の状態なら同じ y を返す）
+            2. 予測確率 π は softmax(logits)。y の前向きは softmax(logits) からの厳密な標本なので E[y] = E[π]
+            3. 実装した adapter だけで使える。既定は呼ばれたら止める
+
+        Args:
+            cond_idx: 条件インデックス, dtype=int64, (B, 3)。モデルと同じデバイス
+            generator: 標本の乱数の CPU の torch.Generator
+            tau: Gumbel-softmax の温度（後ろ向きだけに効く）
+
+        Returns:
+            (y: 勾配の通る one-hot (B, NUM_ACT, NUM_SLOTS), probs: 勾配の通る予測確率 (B, NUM_ACT, NUM_SLOTS))
+
+        Raises:
+            NotImplementedError: 予測確率を返せない adapter で呼んだとき
+        """
+        del cond_idx, generator, tau
+        raise NotImplementedError(f"{self.name} は予測確率を返せない（agg_rate = prob は使えない）")
 
     @abstractmethod
     def rehearsal_loss(self, cond_idx: torch.Tensor, sched: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -665,11 +724,49 @@ def add_loss_grads(params: list[nn.Parameter], rehearsal_loss: torch.Tensor,
 
 
 def settings_config(settings: Stage2Settings) -> dict[str, Any]:
-    """ckpt の config に書く Stage 2 の設定。γ = 0 なら gamma を入れない（γ を入れる前の ckpt と同じ config）"""
+    """ckpt の config に書く Stage 2 の設定。既定のままの項目は入れない（入れる前の ckpt と同じ config）
+
+    Note:
+        γ = 0 なら gamma、agg_weight = none なら agg_weight と sigma0、agg_rate = onehot なら agg_rate を除く
+    """
     d = dataclasses.asdict(settings)
     if settings.gamma == 0:
         del d["gamma"]
+    if settings.agg_weight == "none":
+        del d["agg_weight"], d["sigma0"]
+    if settings.agg_rate == "onehot":
+        del d["agg_rate"]
     return d
+
+
+def variance_weights(tgt: dict, sigma0: float) -> FloatArr:
+    """L_agg のセルの重み ω = (1 / σ²) / mean(1 / σ²)、σ² = V + σ₀²（28 群全体で平均 1）
+
+    Note:
+        1. V は教師の標本誤差の分散 tgt["group_rates_var"]（層ごとの二項分散を A* と同じ重みで積んだもの）。
+           A* = 0 のセルは V = 0 なので、σ₀² が下限になる
+        2. 平均は 28 群 × 12 活動 × 96 スロットで取る。どの群を選んだ step でも同じ ω を使い、
+           L_agg^ω の大きさを素の MSE（ω = 1）とそろえる（λ の意味を大きく変えないため）
+
+    Args:
+        tgt: 教師（st.load_stula_targets()）
+        sigma0: 下限 σ₀（比。0.001 = 0.1 pt）
+
+    Returns:
+        ω, (28, 12, 96)
+
+    Raises:
+        ValueError: group_rates_var が無いとき、有限でない値があるとき、sigma0 が正でないとき
+    """
+    if not sigma0 > 0:
+        raise ValueError(f"sigma0 は正: {sigma0}")
+    if tgt.get("group_rates_var") is None:
+        raise ValueError("group_rates_var が無いので ω を作れない（層表が未生成）")
+    var = np.asarray(tgt["group_rates_var"], dtype=np.float64)
+    if not np.isfinite(var).all():
+        raise ValueError(f"group_rates_var に有限でない値が {int((~np.isfinite(var)).sum())} セルある")
+    inv = 1.0 / (var + sigma0 ** 2)
+    return inv / inv.mean()
 
 
 def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed: int,
@@ -722,7 +819,10 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
     gumbel = torch.Generator().manual_seed(seed)
 
     a_star_all = sl.teacher_tensor(tgt, dev)                                   # (28, 12, 96)
-    omega_all = torch.ones_like(a_star_all)                                    # ω = 1（素の MSE）
+    if settings.agg_weight == "var":
+        omega_all = torch.as_tensor(variance_weights(tgt, settings.sigma0), dtype=a_star_all.dtype, device=dev)
+    else:
+        omega_all = torch.ones_like(a_star_all)                                # ω = 1（素の MSE）
     grid = torch.as_tensor(sm.cond_grid(), dtype=torch.long, device=dev)     # (28, 3)
     params = adapter.trainable_parameters()
     optimizer = torch.optim.AdamW(params, lr=settings.lr, weight_decay=settings.weight_decay)
@@ -753,8 +853,13 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
 
         # ---- 集計側: 生成を通して逆伝播する ----
         optimizer.zero_grad(set_to_none=True)
-        y = adapter.sample_relaxed(cond, gumbel, settings.tau)                  # (d_sub·n, 12, 96)
-        a_hat = sl.group_rates(y, settings.n)                                   # (d_sub, 12, 96)
+        if settings.agg_rate == "prob":
+            y, probs = adapter.sample_relaxed_probs(cond, gumbel, settings.tau)  # どちらも (d_sub·n, 12, 96)
+            a_hat = sl.group_rates(probs, settings.n)                           # 予測確率の群平均 (d_sub, 12, 96)
+        else:
+            y = adapter.sample_relaxed(cond, gumbel, settings.tau)              # (d_sub·n, 12, 96)
+            a_hat = sl.group_rates(y, settings.n)                               # (d_sub, 12, 96)
+        a_hat_onehot = a_hat if settings.agg_rate == "onehot" else sl.group_rates(y, settings.n).detach()
         l_agg = sl.agg_mse_from_rates(a_hat, a_star, omega)
         l_agg.backward()
         agg_gnorm = grad_norm(params)
@@ -779,7 +884,9 @@ def train_stage2(adapter: Stage2Adapter, tgt: dict, teacher_mask: BoolArr, seed:
         with torch.no_grad():
             log: dict[str, float] = {"step": step, "L_agg": float(l_agg.detach()), "L_reh": float(l_reh.detach()),
                                      "lam": settings.lam, "rate_mae": float((a_hat - a_star).abs().mean()),
-                                     "rate_mse": float(((a_hat - a_star) ** 2).mean()), "clip_norm": clip_norm,
+                                     "rate_mse": float(((a_hat - a_star) ** 2).mean()),
+                                     "rate_mse_onehot": float(((a_hat_onehot - a_star) ** 2).mean()),
+                                     "clip_norm": clip_norm,
                                      "agg_gnorm": agg_gnorm, "total_gnorm": total_gnorm, **tug, **aux, **adv_log,
                                      "sec": time.perf_counter() - t0}
         if settings.val_every > 0 and (step % settings.val_every == 0 or step == 1):
@@ -946,6 +1053,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="敵対的損失の重み γ（既定 0 = 足さない。0 より大きければ保存名に _gam{値}）")
     ap.add_argument("--steps", type=int, default=Stage2Settings.steps)
     ap.add_argument("--lr", type=float, default=Stage2Settings.lr, help="学習率（既定 1e-3。既定と違えば保存名に _lr{値}）")
+    ap.add_argument("--agg-weight", choices=AGG_WEIGHTS, default=Stage2Settings.agg_weight,
+                    help="L_agg のセルの重み。none = 素の MSE、var = 1 / (V + σ₀²)（保存名に _wvar{σ₀}）")
+    ap.add_argument("--sigma0", type=float, default=Stage2Settings.sigma0,
+                    help="--agg-weight var の下限 σ₀（比、既定 0.001 = 0.1 pt）")
+    ap.add_argument("--agg-rate", choices=AGG_RATES, default=Stage2Settings.agg_rate,
+                    help="Â の作り方。onehot = 引いた one-hot、prob = 予測確率（保存名に _prate）")
     ap.add_argument("--resume", action="store_true", help="保存済みの最新の ckpt から続ける")
     ap.add_argument("--device", choices=DEVICES, default="cpu")
     ap.add_argument("--threads", type=int, default=0, help="CPU の計算のスレッド数。0 なら torch の既定")
@@ -962,7 +1075,8 @@ def settings_from_args(args: argparse.Namespace) -> Stage2Settings:
     Returns:
         Stage 2 の設定
     """
-    return Stage2Settings(lam=args.lam, steps=args.steps, lr=args.lr, gamma=args.gamma)
+    return Stage2Settings(lam=args.lam, steps=args.steps, lr=args.lr, gamma=args.gamma, agg_weight=args.agg_weight,
+                          sigma0=args.sigma0, agg_rate=args.agg_rate)
 
 
 def main() -> None:
@@ -979,6 +1093,8 @@ def main() -> None:
         ap.error(f"--threads は 0 以上: {args.threads}")
     if args.gamma < 0:
         ap.error(f"--gamma は 0 以上: {args.gamma}")
+    if args.sigma0 <= 0:
+        ap.error(f"--sigma0 は正の値: {args.sigma0}")
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     if args.smoke:

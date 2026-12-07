@@ -102,6 +102,16 @@ class RecurrentAdapter(s2c.Stage2Adapter):
         y, _, _ = s2.sample_soft(self.model, cond_idx, generator, tau, BPTT)
         return y
 
+    def sample_relaxed_probs(self, cond_idx: torch.Tensor, generator: torch.Generator,
+                             tau: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """sample_relaxed と同じ標本と、その履歴の上の予測確率 softmax(logits)（agg_rate = prob 用）
+
+        Returns:
+            (y (B, 12, 96), probs (B, 12, 96))。probs の勾配は logits と、それまでに引いた履歴の両方を通る
+        """
+        y, _, logits = s2.sample_soft(self.model, cond_idx, generator, tau, BPTT)      # logits (B, 96, 12)
+        return y, torch.softmax(logits, dim=-1).permute(0, 2, 1)
+
     def rehearsal_loss(self, cond_idx: torch.Tensor, sched: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """teacher forcing の交差エントロピー（重みなし、1 スロットあたりの nats）"""
         return lm.batch_loss(self.model, cond_idx, sched, weight)

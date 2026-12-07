@@ -170,6 +170,46 @@ def test_cli_lr() -> None:
     print("g. CLI の --lr: OK")
 
 
+def test_variance_weights() -> None:
+    """h. L_agg^ω：重みは平均 1・V が小さいほど大きい・既定のままなら保存名と config が変わらない"""
+    tgt = s2c.st.load_stula_targets()
+    w = s2c.variance_weights(tgt, 1e-3)
+    var = np.asarray(tgt["group_rates_var"], dtype=np.float64)
+    assert w.shape == (sm.D_GROUPS, sm.NUM_ACT, sm.NUM_SLOTS) and np.isfinite(w).all()
+    assert abs(w.mean() - 1.0) < 1e-12
+    order = np.argsort(var.ravel())
+    assert np.all(np.diff(w.ravel()[order]) <= 1e-12)                    # V が大きいほど ω は小さい（単調）
+    assert abs(w.max() / w.min() - (var.max() + 1e-6) / 1e-6) < 1e-6 * w.max() / w.min()
+    on = s2c.Stage2Settings(agg_weight="var", agg_rate="prob")
+    assert on.variant_tag("cpu") == "_lam0.01_wvar0.001_prate_cpu"
+    assert s2c.Stage2Settings(agg_weight="var", sigma0=5e-4).variant_tag("cpu") == "_lam0.01_wvar0.0005_cpu"
+    assert set(s2c.settings_config(s2c.Stage2Settings())) == set(s2c.settings_config(on)) - {
+        "agg_weight", "sigma0", "agg_rate"}
+    ap = s2c.build_parser()
+    parsed = s2c.settings_from_args(ap.parse_args(["--model", "attn_lstm", "--agg-weight", "var", "--agg-rate", "prob"]))
+    assert parsed == on
+    print("h. L_agg^ω の重み・保存名・config・CLI: OK")
+
+
+def test_prob_rates(name: str) -> None:
+    """i. agg_rate = prob：y は sample_relaxed と同じ標本、probs は確率で勾配が通る、2 更新が通る"""
+    adapter = s2c.load_adapter(name, SEED, "cpu")
+    cond = torch.as_tensor(sm.cond_grid(), dtype=torch.long)[:4]
+    y0 = adapter.sample_relaxed(cond, torch.Generator().manual_seed(0), 1.0)
+    y1, probs = adapter.sample_relaxed_probs(cond, torch.Generator().manual_seed(0), 1.0)
+    assert torch.equal(y0.detach(), y1.detach())
+    assert probs.shape == y1.shape and torch.allclose(probs.detach().sum(dim=1), torch.ones(4, sm.NUM_SLOTS), atol=1e-5)
+    probs[:, 3].sum().backward()
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in adapter.model.parameters())
+    tgt = s2c.st.load_stula_targets()
+    history = s2c.train_stage2(adapter, tgt, np.ones(sm.D_GROUPS, dtype=bool), SEED,
+                               s2c.Stage2Settings(steps=2, d_sub=2, n=4, val_every=0, agg_weight="var",
+                                                  agg_rate="prob"))
+    assert len(history) == 2 and all(math.isfinite(h["L_agg"]) and math.isfinite(h["rate_mse_onehot"])
+                                     for h in history)
+    print(f"i. agg_rate = prob の生成と 2 更新（{name}）: OK")
+
+
 if __name__ == "__main__":
     test_gumbel()
     for cell_ in ("lstm", "gru_minimal"):
@@ -179,4 +219,7 @@ if __name__ == "__main__":
     test_refuse_overwrite()
     test_variant_tag()
     test_cli_lr()
+    test_variance_weights()
+    for name_ in ("attn_lstm", "lstm"):
+        test_prob_rates(name_)
     print("all OK")
