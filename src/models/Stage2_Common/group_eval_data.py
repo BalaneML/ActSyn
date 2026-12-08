@@ -77,7 +77,7 @@ METHODS: list[Method] = [
     Method("sa", "SA", "sa", "sa"),
 ]
 
-# 候補モデル P01〜P07 の比較（eval_candidates.ipynb）。LSTM・GRU・SA を同じ表に並べる。Arm のキー → 図と表の名前
+# 候補モデル P01〜P08 の比較（eval_candidates.ipynb）。LSTM・GRU・SA を同じ表に並べる。Arm のキー → 図と表の名前
 CANDIDATE_LABELS: dict[str, str] = {
     "lstm": "LSTM", "gru_minimal": "GRU",
     "rcgan_ch64": "P01 RCGAN",
@@ -92,6 +92,7 @@ CANDIDATE_LABELS: dict[str, str] = {
     **{k: f"P07 §3-C fm γ={k.rsplit('gam', 1)[1]}" for k in mp.CANDIDATE_ARMS if k.startswith("advft_gan_fm_gam")},
     "advft_pf_none": "P07 D pf γ=0",
     **{k: f"P07 D pf γ={k.rsplit('gam', 1)[1]}" for k in mp.CANDIDATE_ARMS if k.startswith("advft_pf_pf_gam")},
+    "attn_lstm_omega_gnb0.3": "P08 Attn-LSTM L_agg^ω＋GNB α=0.3",
 }
 
 

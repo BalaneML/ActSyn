@@ -101,7 +101,7 @@ ARMS: dict[str, Arm] = {
 }
 CPU_MODELS: tuple[str, ...] = ("lstm", "vae_minimal", "gan_minimal_final", "gru_minimal")
 
-# 候補モデル P01〜P07 の比較（2026-12-06 のユーザー決定：LSTM・GRU・SA と並べて eval_overview と同じ評価をする）。
+# 候補モデル P01〜P08 の比較（2026-12-06 のユーザー決定：LSTM・GRU・SA と並べて eval_overview と同じ評価をする）。
 # 種 42。比べる相手の LSTM・GRU は ARMS のもの。P04 は Stage 2 が未決なので、決まったら足す
 _P07_GAMMAS: tuple[float, ...] = (0.001, 0.01, 0.1, 1.0)
 CANDIDATE_ARMS: dict[str, Arm] = {
@@ -121,6 +121,10 @@ CANDIDATE_ARMS: dict[str, Arm] = {
     "advft_pf_none": Arm(sc.Stage2Settings(), "cpu"),                       # P07 D の γ = 0
     **{f"advft_pf_pf_gam{g:g}": Arm(sc.Stage2Settings(gamma=g), "cpu", model="advft_pf_pf", stages=("fine",))
        for g in _P07_GAMMAS},                                               # P07 D
+    # P08（2026-12-08 のユーザー決定）：Attn-LSTM additive に L_agg^ω と Gradient Norm Balancing（α = 0.3）。
+    # Pre-trained は attn_lstm と同じ
+    "attn_lstm_omega_gnb0.3": Arm(sc.Stage2Settings(agg_weight="var", agg_rate="prob", gnb_alpha=0.3), "cpu",
+                                  model="attn_lstm", stages=("fine",)),
 }
 
 

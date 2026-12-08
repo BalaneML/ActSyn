@@ -1,7 +1,7 @@
 """
 eval_candidates.py
 ==================
-候補モデル P01〜P07 を、LSTM・GRU・SA と同じ評価（eval_overview の一覧表）で比べる（2026-12-06 のユーザー決定）。
+候補モデル P01〜P08 を、LSTM・GRU・SA と同じ評価（eval_overview の一覧表）で比べる（2026-12-06 のユーザー決定）。
 notebooks/eval_candidates/eval_candidates.ipynb から呼ぶ。表は eval_overview.py の関数をそのまま使い、
 ここには候補モデル用の図と、P07 の学習の記録・P06 の種の幅を読む関数だけを置く。
 
@@ -9,9 +9,10 @@ notebooks/eval_candidates/eval_candidates.ipynb から呼ぶ。表は eval_overv
     LSTM・GRU の Pre-trained / Fine-tuned、SA、P01 RCGAN（critic の幅 64）、P02 C-RNN-GAN（= P07 の B）、
     P03 TimeGAN（教師ありの項なし・あり）、P06 Attention RNN（2 つの再帰の層 × 3 つの注意）、
     P04（BCE・WGAN × critic の幅 128・64）、
-    P07（A：LSTM を写した生成器、C：adv、§3-C：fm、D：pf。γ = 0.001・0.01・0.1・1）
+    P07（A：LSTM を写した生成器、C：adv、§3-C：fm、D：pf。γ = 0.001・0.01・0.1・1）、
+    P08（Attn-LSTM additive に L_agg^ω と Gradient Norm Balancing α = 0.3、2026-12-08）
 
-★Pre-trained が別の Arm と同じ手法（P03 の教師あり、P07 の γ > 0）は、図の白抜きの丸に元の Arm の Pre-trained を
+★Pre-trained が別の Arm と同じ手法（P03 の教師あり、P07 の γ > 0、P08）は、図の白抜きの丸に元の Arm の Pre-trained を
   描く（PRE_OF）。表では Fine-tuned の列だけが出る
 
 データフロー:
@@ -72,14 +73,15 @@ TABLE_NAME = "eval_candidates"          # outputs/eval_overview/eval_candidates_
 # Pre-trained が別の Arm と同じ手法 → その Pre-trained の method key
 PRE_OF: dict[str, str] = {
     "timegan_sup": "timegan_pre",
+    "attn_lstm_omega_gnb0.3": "attn_lstm_pre",
     **{k: "advft_gan_none_pre" for k in mp.CANDIDATE_ARMS if k.startswith(("advft_gan_adv_", "advft_gan_fm_"))},
     **{k: "advft_pf_none_pre" for k in mp.CANDIDATE_ARMS if k.startswith("advft_pf_pf_")},
 }
 
 # 系統の色。行の名前で手法を見分けるので、色は系統をまとめる補助（dataviz の参照パレットの 1〜3 は
-# validate_palette.js --pairs all で合格、2026-12-06）。基準（LSTM・GRU・SA）は文字の色
+# validate_palette.js --pairs all で合格、2026-12-06。P08 の 7 番の紫は未検証、2026-12-08）。基準（LSTM・GRU・SA）は文字の色
 FAMILY_COLORS: dict[str, str] = {"基準": "#191919", "GAN 系（P01〜P04）": "#f47230", "P06 Attention": "#00b894",
-                                 "P07 敵対的損失": "#257de0"}
+                                 "P07 敵対的損失": "#257de0", "P08 損失の改良": "#6a4ce2"}
 INK = eop.INK
 ATUS_COLOR = eop.ATUS_COLOR
 BASE_COLOR = eop.BASE_COLOR
@@ -95,6 +97,8 @@ def family_of(arm: str) -> str:
     """Arm のキー（SA は "sa"）→ 系統の名前（FAMILY_COLORS のキー）"""
     if arm in ("lstm", "gru_minimal", "sa"):
         return "基準"
+    if arm == "attn_lstm_omega_gnb0.3":
+        return "P08 損失の改良"
     if arm.startswith("attn_"):
         return "P06 Attention"
     if arm.startswith("advft_") and arm != "advft_gan_none":
@@ -673,6 +677,7 @@ PANEL_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
                                    *[f"advft_gan_adv_gam{g:g}" for g in GAMMAS])),
     "p07_fm": ("P07 §3-C fm", ("lstm", "advft_gan_none", *[f"advft_gan_fm_gam{g:g}" for g in GAMMAS])),
     "p07_pf": ("P07 D pf", ("lstm", "advft_pf_none", *[f"advft_pf_pf_gam{g:g}" for g in GAMMAS])),
+    "p08": ("P08 L_agg^ω＋GNB", ("lstm", "attn_lstm", "attn_lstm_omega_gnb0.3")),
 }
 
 

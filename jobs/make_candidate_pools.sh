@@ -6,7 +6,7 @@
 #PBS -r n
 #PBS -m e
 #
-# 候補モデル P01〜P07 の評価のプール（個票）を作る（make_eval_pools.py の CANDIDATE_ARMS、種 42）。
+# 候補モデル P01〜P08 の評価のプール（個票）を作る（make_eval_pools.py の CANDIDATE_ARMS、種 42）。
 # notebooks/eval_candidates/eval_candidates.ipynb が読む。Arm ごとに 1 本ずつ並べて回す（1 本 THREADS スレッド）。
 #
 # ★プールは採点したのと同じ計算機で作る（採点 CSV とプールが一致するかを eval_overview.verify_scores で確かめるため）。
@@ -23,7 +23,7 @@ cd "${PBS_O_WORKDIR}"
 source jobs/_common.sh
 
 THREADS="${THREADS:-1}"
-ARMS="${ARMS:-rcgan_bce_ch128 rcgan_bce_ch64 rcgan_wgan_ch128 rcgan_wgan_ch64 advft_gan_none timegan timegan_sup attn_lstm attn_gru attn_lstm_dot attn_gru_dot attn_lstm_multihead attn_gru_multihead advft_lstm_none advft_gan_adv_gam0.001 advft_gan_adv_gam0.01 advft_gan_adv_gam0.1 advft_gan_adv_gam1 advft_gan_fm_gam0.001 advft_gan_fm_gam0.01 advft_gan_fm_gam0.1 advft_gan_fm_gam1 advft_pf_none advft_pf_pf_gam0.001 advft_pf_pf_gam0.01 advft_pf_pf_gam0.1 advft_pf_pf_gam1}"
+ARMS="${ARMS:-rcgan_bce_ch128 rcgan_bce_ch64 rcgan_wgan_ch128 rcgan_wgan_ch64 advft_gan_none timegan timegan_sup attn_lstm attn_gru attn_lstm_dot attn_gru_dot attn_lstm_multihead attn_gru_multihead advft_lstm_none advft_gan_adv_gam0.001 advft_gan_adv_gam0.01 advft_gan_adv_gam0.1 advft_gan_adv_gam1 advft_gan_fm_gam0.001 advft_gan_fm_gam0.01 advft_gan_fm_gam0.1 advft_gan_fm_gam1 advft_pf_none advft_pf_pf_gam0.001 advft_pf_pf_gam0.01 advft_pf_pf_gam0.1 advft_pf_pf_gam1 attn_lstm_omega_gnb0.3}"
 LOGDIR="${REPO}/outputs/logs"
 mkdir -p "${LOGDIR}"
 echo "threads=${THREADS} arms=${ARMS} host=$(hostname) commit=$(git rev-parse --short HEAD)"
