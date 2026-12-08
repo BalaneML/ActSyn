@@ -465,7 +465,7 @@ def train(epochs: int = EPOCHS, seed: int = SEED, save_path: Path | None = MODEL
           device: str = DEVICE, weighted: bool = WEIGHTED_LOSS,
           build_model: Callable[..., nn.Module] = LSTMScheduler,
           time_enc: TimeEncoding = TIME_ENC, hidden: int = HIDDEN, num_layers: int = NUM_LAYERS,
-          weight_decay: float = WEIGHT_DECAY) -> tuple[Any, dict[str, list[float]]]:
+          weight_decay: float = WEIGHT_DECAY, data_arm: str = "base") -> tuple[Any, dict[str, list[float]]]:
     """学習し、val の交差エントロピーが最良の重みのモデルを返す
 
     Note:
@@ -474,6 +474,7 @@ def train(epochs: int = EPOCHS, seed: int = SEED, save_path: Path | None = MODEL
         3. val の交差エントロピーも、学習と同じ weighted で測る
         4. モデルは build_model(hidden=hidden, num_layers=num_layers, time_enc=time_enc) で作る
         5. config に weight_decay を残す（幅・層数は save_ckpt が残す）
+        6. data_arm で学習データを替える（gm.load_split(data_arm)、val は arm によらず共通）。config に data_arm を残す
 
     Args:
         epochs: 学習 epoch の上限, default=EPOCHS=1000
@@ -486,6 +487,7 @@ def train(epochs: int = EPOCHS, seed: int = SEED, save_path: Path | None = MODEL
         hidden: 隠れ状態の幅 H, default=HIDDEN=64
         num_layers: 再帰の層数, default=NUM_LAYERS=1
         weight_decay: 重み行列に掛ける AdamW の weight decay, default=WEIGHT_DECAY=1.0
+        data_arm: 学習データの arm（GRU_Aggregate/data_arms.py の DATA_ARMS のキー）, default="base"
 
     Returns:
         (最良の重みを戻したモデル, 学習曲線 {"epoch", "train", "val", "sec"})
@@ -498,7 +500,7 @@ def train(epochs: int = EPOCHS, seed: int = SEED, save_path: Path | None = MODEL
     check_time_enc(time_enc)
 
     torch.manual_seed(seed)
-    train_part, val_part = gm.load_split()
+    train_part, val_part = gm.load_split(data_arm)
     # ★LSTMScheduler と GRUMinimalScheduler のどちらも来る（forward・step・embed_cond・hidden・num_layers が同じ形）
     model: Any = build_model(hidden=hidden, num_layers=num_layers, time_enc=time_enc).to(device)
     optimizer = torch.optim.AdamW(param_groups(model, weight_decay), lr=LR)
@@ -506,7 +508,8 @@ def train(epochs: int = EPOCHS, seed: int = SEED, save_path: Path | None = MODEL
     val_loader = gm.make_loader(val_part, shuffle=False)
     print(f"device={device}  arch={type(model).__name__}  train={len(train_part.sched)}  val={len(val_part.sched)}  "
           f"hidden={model.hidden}  num_layers={model.num_layers}  weight_decay={weight_decay:g}  "
-          f"weighted_loss={weighted}  time_enc={model.time_enc}  params={count_params(model):,}", flush=True)
+          f"weighted_loss={weighted}  time_enc={model.time_enc}  data_arm={data_arm}  params={count_params(model):,}",
+          flush=True)
 
     history: dict[str, list[float]] = {"epoch": [], "train": [], "val": [], "sec": []}
     best_val, best_epoch, no_improve = math.inf, 0, 0
@@ -535,7 +538,7 @@ def train(epochs: int = EPOCHS, seed: int = SEED, save_path: Path | None = MODEL
     print(f"restored best: epoch {best_epoch} (val {best_val:.5f})", flush=True)
     if save_path is not None:
         save_ckpt(model, save_path, seed, extra={
-            "arch": type(model).__name__, "weighted_loss": weighted, "weight_decay": weight_decay,
+            "arch": type(model).__name__, "weighted_loss": weighted, "weight_decay": weight_decay, "data_arm": data_arm,
             "best_epoch": best_epoch, "best_val": best_val, "stopped_epoch": ep, "history": history})
         print(f"saved model to {save_path}")
     return model, history
@@ -678,19 +681,24 @@ def size_tag(hidden: int = HIDDEN, num_layers: int = NUM_LAYERS, weight_decay: f
 
 
 def ckpt_path(seed: int, weighted: bool = WEIGHTED_LOSS, time_enc: TimeEncoding = TIME_ENC,
-              hidden: int = HIDDEN, num_layers: int = NUM_LAYERS, weight_decay: float = WEIGHT_DECAY) -> Path:
+              hidden: int = HIDDEN, num_layers: int = NUM_LAYERS, weight_decay: float = WEIGHT_DECAY,
+              data_arm: str = "base") -> Path:
     """最良の ckpt のパス（例: 重み付き・時刻符号なし・種 43 は lstm_aggregate_weighted_s43.pt、
     learned・種 43 は lstm_aggregate_time_learned_s43.pt、learned・H = 128・wd = 0.01・種 42 は
-    lstm_aggregate_time_learned_h128_wd0.01.pt）"""
-    tags = f"{loss_tag(weighted)}{time_tag(time_enc)}{size_tag(hidden, num_layers, weight_decay)}{run_suffix(seed)}"
+    lstm_aggregate_time_learned_h128_wd0.01.pt、さらに data_arm = frac25 なら
+    lstm_aggregate_time_learned_h128_wd0.01_datafrac25.pt。base の data_arm は印を付けない）"""
+    tags = (f"{loss_tag(weighted)}{time_tag(time_enc)}{size_tag(hidden, num_layers, weight_decay)}"
+            f"{gm.da.arm_tag(data_arm)}{run_suffix(seed)}")
     return MODEL_SAVE_PATH.with_name(f"{MODEL_SAVE_PATH.stem}{tags}{MODEL_SAVE_PATH.suffix}")
 
 
 def pool_path(seed: int, weighted: bool = WEIGHTED_LOSS, time_enc: TimeEncoding = TIME_ENC,
-              hidden: int = HIDDEN, num_layers: int = NUM_LAYERS, weight_decay: float = WEIGHT_DECAY) -> Path:
+              hidden: int = HIDDEN, num_layers: int = NUM_LAYERS, weight_decay: float = WEIGHT_DECAY,
+              data_arm: str = "base") -> Path:
     """生成プールの CSV のパス（例: 重み付き・時刻符号なし・種 43 は lstm_aggregate_samples_weighted_s43.csv、
     fixed・種 42 は lstm_aggregate_samples_time_fixed.csv）。印の並びは ckpt_path と同じ"""
-    tags = f"{loss_tag(weighted)}{time_tag(time_enc)}{size_tag(hidden, num_layers, weight_decay)}{run_suffix(seed)}"
+    tags = (f"{loss_tag(weighted)}{time_tag(time_enc)}{size_tag(hidden, num_layers, weight_decay)}"
+            f"{gm.da.arm_tag(data_arm)}{run_suffix(seed)}")
     return GEN_SAVE_PATH.with_name(f"{GEN_SAVE_PATH.stem}{tags}{GEN_SAVE_PATH.suffix}")
 
 
@@ -703,10 +711,10 @@ def write_pool(model: LSTMScheduler, path: Path) -> None:
 
 
 def smoke(weighted: bool = WEIGHTED_LOSS, time_enc: TimeEncoding = TIME_ENC, hidden: int = HIDDEN,
-          num_layers: int = NUM_LAYERS, weight_decay: float = WEIGHT_DECAY) -> None:
+          num_layers: int = NUM_LAYERS, weight_decay: float = WEIGHT_DECAY, data_arm: str = "base") -> None:
     """2 epoch 学習し、生成の形を確かめる（何も保存しない）"""
     model, history = train(epochs=2, save_path=None, weighted=weighted, time_enc=time_enc, hidden=hidden,
-                           num_layers=num_layers, weight_decay=weight_decay)
+                           num_layers=num_layers, weight_decay=weight_decay, data_arm=data_arm)
     assert len(history["val"]) == 2 and all(math.isfinite(v) for v in history["val"])
     pool = group_pool(model, 2)
     assert pool.shape == (D_GROUPS, 2, NUM_SLOTS) and 0 <= pool.min() and pool.max() < NUM_ACT
@@ -723,6 +731,8 @@ def main() -> None:
     ap.add_argument("--hidden", type=int, default=HIDDEN)
     ap.add_argument("--num-layers", type=int, default=NUM_LAYERS)
     ap.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
+    ap.add_argument("--data-arm", choices=tuple(gm.da.DATA_ARMS), default="base",
+                    help="学習データの arm（base 以外は保存名に _data{arm}）")
     ap.add_argument("--no-pool", action="store_true")
     ap.add_argument("--pool-only", action="store_true")
     ap.add_argument("--smoke", action="store_true")
@@ -731,19 +741,21 @@ def main() -> None:
         ap.error("--no-pool と --pool-only は併用できない")
 
     size = {"hidden": args.hidden, "num_layers": args.num_layers, "weight_decay": args.weight_decay}
-    ckpt = ckpt_path(args.seed, args.weighted_loss, args.time_enc, **size)
-    pool = pool_path(args.seed, args.weighted_loss, args.time_enc, **size)
+    ckpt = ckpt_path(args.seed, args.weighted_loss, args.time_enc, **size, data_arm=args.data_arm)
+    pool = pool_path(args.seed, args.weighted_loss, args.time_enc, **size, data_arm=args.data_arm)
     print(f"[config] seed={args.seed} epochs={args.epochs} weighted_loss={args.weighted_loss}  "
           f"time_enc={args.time_enc}  hidden={args.hidden}  num_layers={args.num_layers}  "
-          f"weight_decay={args.weight_decay:g}  ckpt={ckpt.name}  pool={pool.name}")
+          f"weight_decay={args.weight_decay:g}  data_arm={args.data_arm}  ckpt={ckpt.name}  pool={pool.name}")
     if args.smoke:
-        smoke(args.weighted_loss, args.time_enc, **size)
+        smoke(args.weighted_loss, args.time_enc, **size, data_arm=args.data_arm)
         return
     if args.pool_only:
         model = load_model(ckpt)
     else:
+        if args.data_arm != "base" and ckpt.exists():
+            ap.error(f"{ckpt} が既にある（上書きしない。消すか別の種で回す）")
         model, _ = train(epochs=args.epochs, seed=args.seed, save_path=ckpt, weighted=args.weighted_loss,
-                         time_enc=args.time_enc, **size)
+                         time_enc=args.time_enc, **size, data_arm=args.data_arm)
     if not args.no_pool:
         write_pool(model, pool)
 

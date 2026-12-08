@@ -130,6 +130,8 @@ def _load(name: str, path: Path) -> Any:
 
 # データ・分割・条件・時刻符号・CSV 形式の唯一の出所
 sm: Any = _load("gru_ddpm_simple_model", REPO_ROOT / "src" / "models" / "DDPM_Aggregate_Simple" / "model.py")
+# 学習データの arm（データ量の実験、2026-12-07）。既定の base は今までと同じ学習分割
+da: Any = _load("gru_data_arms", Path(__file__).resolve().parent / "data_arms.py")
 
 IntArr = npt.NDArray[np.int64]
 FloatArr = npt.NDArray[np.float64]
@@ -200,15 +202,27 @@ class SplitPart(NamedTuple):
     weight: FloatArr     # 調査ウェイト TUFINLWGT, (N,)
 
 
-def load_split() -> tuple[SplitPart, SplitPart]:
-    """ATUS 2024 平日を DDPM と同じ規則で学習 / 評価に分ける
+def load_split(arm: str = "base") -> tuple[SplitPart, SplitPart]:
+    """ATUS 2024 平日を DDPM と同じ規則で学習 / 評価に分け、学習分割を arm のデータに替える
+
+    Note:
+        1. val は arm によらず ATUS 2024 平日の評価分割 373 人
+        2. arm = base は今までの load_split() と同じ配列を返す
+
+    Args:
+        arm: 学習データの arm（data_arms.DATA_ARMS のキー）, default="base"
 
     Returns:
-        (train 3,363 人, val 373 人)
+        (train, val 373 人)。train は base で 3,363 人
+
+    Raises:
+        ValueError: 未知の arm のとき
+        FileNotFoundError: arm = years で複数年のデータセットが無いとき
     """
     cond_idx, sched, weight, _ = sm.load_data()
     train_idx, val_idx = sm.split_indices(len(sched))
-    return (SplitPart(cond_idx[train_idx], sched[train_idx], weight[train_idx]),
+    train = da.train_arrays(arm, cond_idx[train_idx], sched[train_idx], weight[train_idx])
+    return (SplitPart(*train),
             SplitPart(cond_idx[val_idx], sched[val_idx], weight[val_idx]))
 
 

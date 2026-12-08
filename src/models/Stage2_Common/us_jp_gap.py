@@ -64,6 +64,15 @@ TIMEBAND_PATH = sc.REPO_ROOT / "data" / "processed" / "stula" / "timeband_weekda
 
 ATUS_JP_KEY = "atus_jp"
 ATUS_JP_LABEL = "ATUS 平日（日本の群構成）"
+# 手法の key → 名前（eval_overview の 11 手法と候補モデルの 48 手法。同じ key は同じ名前）
+METHOD_LABELS: dict[str, str] = {m.key: m.label for m in [*ge.METHODS, *ge.CANDIDATE_METHODS]}
+# 縮み率の行：(モデルの名前, Pre-trained の key, Fine-tuned の key)
+ModelSpec = tuple[str, str, str]
+
+
+def default_models() -> list[ModelSpec]:
+    """eval_overview の縮み率の行（mp.ARMS の順）"""
+    return [(ge.MODEL_LABELS[m], f"{m}_pre", f"{m}_fine") for m in ge.mp.ARMS]
 N_SEX, N_PER_SEX = 2, 14                  # d = 性 × 14 + 年齢 × 2 + 就業
 SEX_JA: tuple[str, ...] = ("男", "女")
 SP = int(sc.st.Common.SLEEP_PERSONAL)
@@ -414,13 +423,15 @@ def classify(pre_gap: float, fine_gap: float, min_gap: float, floor: tuple[float
 
 
 def closure_table(gaps: dict[str, dict[str, float]], truth: dict[str, float],
-                  floors: dict[str, tuple[float, float]] | None = None) -> pd.DataFrame:
+                  floors: dict[str, tuple[float, float]] | None = None,
+                  models: list[ModelSpec] | None = None) -> pd.DataFrame:
     """項目 × モデルの縮み率の表
 
     Args:
         gaps: 手法の key（lstm_pre・…・sa・atus_jp）→ gap_items の戻り値
         truth: truth_values の戻り値
         floors: 項目の key → 床の区間（起床・就寝だけ）
+        models: 縮み率の行（モデルの名前, Pre の key, Fine の key）。None なら default_models()
 
     Returns:
         列 family・item・label・trained・truth・atus_gap・us_jp・model・pre_gap・fine_gap・sa_gap・closure・class。
@@ -433,11 +444,11 @@ def closure_table(gaps: dict[str, dict[str, float]], truth: dict[str, float],
         floor = fl.get(item.key)
         atus_gap = gaps[ATUS_JP_KEY][item.key]
         us_jp = abs(excess(atus_gap, floor)) >= item.min_gap
-        for model in ge.mp.ARMS:
-            pre_gap, fine_gap = gaps[f"{model}_pre"][item.key], gaps[f"{model}_fine"][item.key]
+        for model_label, pre_key, fine_key in default_models() if models is None else models:
+            pre_gap, fine_gap = gaps[pre_key][item.key], gaps[fine_key][item.key]
             rows.append({"family": item.family, "item": item.key, "label": item.label, "trained": item.trained,
                          "truth": truth[item.key], "atus_gap": atus_gap, "us_jp": us_jp,
-                         "model": ge.MODEL_LABELS[model], "pre_gap": pre_gap, "fine_gap": fine_gap,
+                         "model": model_label, "pre_gap": pre_gap, "fine_gap": fine_gap,
                          "sa_gap": gaps["sa"][item.key], "closure": closure(pre_gap, fine_gap, floor),
                          "class": classify(pre_gap, fine_gap, item.min_gap, floor)})
     return pd.DataFrame(rows)
@@ -485,7 +496,7 @@ def sex_table(pools: dict[str, IntArr], atus: AtusData, atus_pool: IntArr, tgt: 
     pop = np.asarray(refs["pop"], dtype=np.float64)
     a_star = np.asarray(tgt["group_rates_tbl"], dtype=np.float64)
     sources: dict[str, FloatArr] = {"japan": a_star, ATUS_JP_KEY: atus_rates(atus)}
-    labels = {"japan": "日本（公表）", ATUS_JP_KEY: ATUS_JP_LABEL} | {m.key: m.label for m in ge.METHODS}
+    labels = {"japan": "日本（公表）", ATUS_JP_KEY: ATUS_JP_LABEL} | METHOD_LABELS
     for key, pool in pools.items():
         sources[key] = np.asarray(sc.cur.pool_to_slot_rates(pool), dtype=np.float64)
     for key, r in sources.items():
@@ -782,13 +793,18 @@ def teacher_fit(rates: FloatArr, tgt: dict[str, Any]) -> dict[str, float]:
     return {k: float(res[k]) for k in ("rate_mse", "rate_mae", "dev_rmse", "dev_mae")}
 
 
-def build(seed: int = sc.SEED) -> GapResult:
-    """11 手法と ATUS（日本の群構成）の日米差の表をまとめて作る
+def build(seed: int = sc.SEED, methods: list[Any] | None = None, models: list[ModelSpec] | None = None) -> GapResult:
+    """手法（既定は 11 手法）と ATUS（日本の群構成）の日米差の表をまとめて作る
+
+    Args:
+        seed: 種
+        methods: 差を測る手法（group_eval_data.Method の list）。None なら ge.METHODS。候補モデルは ge.CANDIDATE_METHODS
+        models: 縮み率の行（closure_table の models）。None なら default_models()
 
     Raises:
         ValueError: プールが無い手法があるとき（縮み率には Pre・Fine・SA がすべて要る）
     """
-    pools, missing = ge.load_pools(seed)
+    pools, missing = ge.load_pools(seed, methods)
     if missing:
         raise ValueError(f"プールが無い手法: {missing}")
     refs = ge.load_refs()
@@ -801,24 +817,24 @@ def build(seed: int = sc.SEED) -> GapResult:
     gaps[ATUS_JP_KEY] = gap_items(atus_pool, tgt, refs, rates=rates)
     truth = truth_values(tgt, refs)
     floor = sleep_definition_floor(atus, refs, tgt)
-    labels = {m.key: m.label for m in ge.METHODS} | {ATUS_JP_KEY: ATUS_JP_LABEL}
+    labels = METHOD_LABELS | {ATUS_JP_KEY: ATUS_JP_LABEL}
     long = pd.DataFrame([{"method_key": mk, "method": labels[mk], "family": item.family, "item": item.key,
                           "label": item.label, "gap": vals[item.key]}
                          for mk, vals in gaps.items() for item in ITEMS])
     resp = ge.all_responses({ATUS_JP_KEY: atus_pool}, refs)
     responses = ["part_absmean", "wake", "bed", *[f"part_{ge.ACT_JA[c]}" for c in ge.EXACT_ACTS]]
-    return GapResult(gaps=long, truth=truth, closure=closure_table(gaps, truth, floors_from(floor)), floor=floor,
+    return GapResult(gaps=long, truth=truth, closure=closure_table(gaps, truth, floors_from(floor), models), floor=floor,
                      composition=composition_effect(atus, tgt), sex=sex_table(pools, atus, atus_pool, tgt, refs),
                      atus_g3=ge.anova_by(resp, responses, [ATUS_JP_KEY]), groups=group_size_table(atus),
                      resample=resample_check(atus, atus_pool), teacher=teacher_fit(rates, tgt))
 
 
-def wide_gaps(result: GapResult, family: str) -> pd.DataFrame:
-    """1 つの分類の差を、行 項目 × 列（日本・ATUS・11 手法）の表にする"""
+def wide_gaps(result: GapResult, family: str, methods: list[Any] | None = None) -> pd.DataFrame:
+    """1 つの分類の差を、行 項目 × 列（日本・ATUS・手法）の表にする（methods が None なら 11 手法）"""
     sub = result.gaps.loc[result.gaps["family"] == family]
     piv = sub.pivot(index="label", columns="method", values="gap")
     order = [it.label for it in ITEMS if it.family == family]
-    cols = [ATUS_JP_LABEL] + [m.label for m in ge.METHODS]
+    cols = [ATUS_JP_LABEL] + [m.label for m in (ge.METHODS if methods is None else methods)]
     piv = piv.reindex(index=order, columns=cols)
     truth = pd.Series({it.label: result.truth[it.key] for it in ITEMS if it.family == family}, name="日本（公表）")
     out = pd.concat([truth.reindex(order), piv], axis=1)
@@ -826,16 +842,17 @@ def wide_gaps(result: GapResult, family: str) -> pd.DataFrame:
     return out
 
 
-def class_counts(closure_tbl: pd.DataFrame, us_jp_only: bool = True) -> pd.DataFrame:
+def class_counts(closure_tbl: pd.DataFrame, us_jp_only: bool = True, models: list[str] | None = None) -> pd.DataFrame:
     """分類 × モデルの項目数（行 family、列 (モデル, 分類)）
 
     Args:
         closure_tbl: closure_table の戻り値
         us_jp_only: True なら日米差のある項目（列 us_jp）だけを数える
+        models: 列に並べるモデルの名前の順。None なら mp.ARMS の順
     """
     tbl = closure_tbl.loc[closure_tbl["us_jp"]] if us_jp_only else closure_tbl
     cnt = tbl.groupby(["family", "model", "class"]).size().unstack(["model", "class"], fill_value=0)
-    models = [ge.MODEL_LABELS[m] for m in ge.mp.ARMS]
+    models = [ge.MODEL_LABELS[m] for m in ge.mp.ARMS] if models is None else models
     cols = [(m, c) for m in models for c in CLASS_ORDER if (m, c) in cnt.columns]
     return cnt.reindex(index=[f for f in FAMILIES if f in cnt.index], columns=pd.MultiIndex.from_tuples(cols))
 
@@ -857,16 +874,21 @@ def actor_minutes(sex_tbl: pd.DataFrame) -> pd.DataFrame:
     return piv[["source", "sex", "activity", "participation", "share_pt", "minutes_per_actor"]]
 
 
-def save(result: GapResult, seed: int = sc.SEED) -> list[Path]:
+def save(result: GapResult, seed: int = sc.SEED, name: str = "us_jp") -> list[Path]:
     """表を outputs/eval_overview/ に書き出す
+
+    Args:
+        result: build の戻り値
+        seed: 種
+        name: ファイル名の頭（候補モデルの比較は eval_candidates_us_jp。eval_overview の CSV を上書きしない）
 
     Returns:
         書いたファイルのパス
     """
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    paths = {f"us_jp_gap_seed{seed}.csv": result.gaps, f"us_jp_closure_seed{seed}.csv": result.closure,
-             "us_jp_sleep_floor.csv": result.floor.reset_index(), "us_jp_composition.csv": result.composition,
-             f"us_jp_sex_seed{seed}.csv": result.sex}
+    paths = {f"{name}_gap_seed{seed}.csv": result.gaps, f"{name}_closure_seed{seed}.csv": result.closure,
+             f"{name}_sleep_floor.csv": result.floor.reset_index(), f"{name}_composition.csv": result.composition,
+             f"{name}_sex_seed{seed}.csv": result.sex}
     out: list[Path] = []
     for name, frame in paths.items():
         p = OUT_DIR / name

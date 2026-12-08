@@ -419,7 +419,7 @@ def score_csv_path(method: Any, seed: int = sc.SEED) -> Path:
     if method.stage == "sa":
         sa_stem = ge.SA_POOL.name.removesuffix("_pool.npz")
         return sc.OUT_DIR / f"{sc.STEM_HEAD}_{sa_stem}_sa.csv"
-    adapter = sc.load_adapter(method.model, seed, "cpu")
+    adapter = sc.load_adapter(mp.adapter_name(method.model), seed, "cpu")
     return sc.OUT_DIR / f"{mp.arm_stem(adapter, method.model, method.stage, seed)}.csv"
 
 
@@ -562,6 +562,11 @@ GROUP_FIT_ALL = "all"     # group_rate_fit の activity 列で、12 活動 × 96
 AGE7_LABELS: tuple[str, ...] = ("15–24", "25–34", "35–44", "45–54", "55–64", "65–74", "75+")
 
 
+def _methods(methods: list[Any] | None) -> list[Any]:
+    """手法の list。None なら ge.METHODS（11 手法）。候補モデルの比較は ge.CANDIDATE_METHODS を渡す"""
+    return list(ge.METHODS) if methods is None else list(methods)
+
+
 def group_label(d: int) -> str:
     """群の番号 d（0..27）を「男有業 45–54」の形にする（d = 14 × 性 + 2 × 年齢 + 就業）"""
     sex, rest = divmod(d, 14)
@@ -590,7 +595,7 @@ def atus_group_rates() -> FloatArr:
 
 
 def group_rate_fit(pools: dict[str, IntArr], tgt: dict[str, Any],
-                   atus_rates: FloatArr | None = None) -> pd.DataFrame:
+                   atus_rates: FloatArr | None = None, methods: list[Any] | None = None) -> pd.DataFrame:
     """群ごと・活動ごとの、時刻別行動者率の A* との MAE（pt）・wMAPE と、MAE の床
 
     MAE（pt）= 96 スロットの |生成 − A*| × 100 の平均。activity = GROUP_FIT_ALL の行は 12 活動 × 96 スロットの平均で、
@@ -611,6 +616,7 @@ def group_rate_fit(pools: dict[str, IntArr], tgt: dict[str, Any],
         pools: 手法の key → 評価のプール (28, M, 96)
         tgt: 教師（st.load_stula_targets()）。group_rates_var が要る
         atus_rates: ATUS 平日の群別の率 (28, 12, 96)（atus_group_rates()）。None なら ATUS の行を作らない
+        methods: 計算する手法。None なら ge.METHODS
 
     Returns:
         列 method_key・d・activity（活動名か GROUP_FIT_ALL）・mae_pt・wmape・floor_pt の縦持ち DataFrame
@@ -651,7 +657,7 @@ def group_rate_fit(pools: dict[str, IntArr], tgt: dict[str, Any],
         return out
 
     rows: list[dict[str, Any]] = []
-    for method in ge.METHODS:
+    for method in _methods(methods):
         if method.key not in pools:
             continue
         pool = np.asarray(pools[method.key], dtype=np.int64)
@@ -663,7 +669,7 @@ def group_rate_fit(pools: dict[str, IntArr], tgt: dict[str, Any],
     return pd.DataFrame(rows)
 
 
-def group_fit_table(fit: pd.DataFrame, activity: str = GROUP_FIT_ALL) -> pd.DataFrame:
+def group_fit_table(fit: pd.DataFrame, activity: str = GROUP_FIT_ALL, methods: list[Any] | None = None) -> pd.DataFrame:
     """group_rate_fit の 1 活動分を、行 28 群 × 列 手法 の MAE（pt）の表にする
 
     列は METHODS の順に手法、ATUS（あれば）、最後に「床（M = 2,000）」（Pre/Fine のプールの床。SA の床は別）。
@@ -671,27 +677,30 @@ def group_fit_table(fit: pd.DataFrame, activity: str = GROUP_FIT_ALL) -> pd.Data
     Args:
         fit: group_rate_fit の戻り値
         activity: 活動名か GROUP_FIT_ALL
+        methods: 列に並べる手法。None なら ge.METHODS。床は最初の手法（Pre/Fine のプール）のもの
 
     Returns:
         行 群の名前（d の順）× 列 手法の名前 の DataFrame
     """
+    ms = _methods(methods)
     sub = fit.loc[fit["activity"] == activity]
     mae = sub.pivot(index="d", columns="method_key", values="mae_pt")
-    labels = {m.key: m.label for m in ge.METHODS} | {ATUS_KEY: ATUS_LABEL}
-    keys = [m.key for m in ge.METHODS if m.key in mae.columns] + ([ATUS_KEY] if ATUS_KEY in mae.columns else [])
+    labels = {m.key: m.label for m in ms} | {ATUS_KEY: ATUS_LABEL}
+    keys = [m.key for m in ms if m.key in mae.columns] + ([ATUS_KEY] if ATUS_KEY in mae.columns else [])
     out = mae[keys].rename(columns=labels)
-    floor = sub.loc[sub["method_key"] == ge.METHODS[0].key].set_index("d")["floor_pt"]
+    floor = sub.loc[sub["method_key"] == ms[0].key].set_index("d")["floor_pt"]
     out[f"床（M = {sc.EVAL_N:,}）"] = floor
     out.index = pd.Index([group_label(int(d)) for d in out.index], name="群")
     return out
 
 
-def group_fit_summary(fit: pd.DataFrame, pop: FloatArr) -> pd.DataFrame:
+def group_fit_summary(fit: pd.DataFrame, pop: FloatArr, methods: list[Any] | None = None) -> pd.DataFrame:
     """手法ごとの、群別の MAE（12 活動の平均、pt）の要約
 
     Args:
         fit: group_rate_fit の戻り値
         pop: 28 群の日本の推定人口, (28,)
+        methods: 行に並べる手法。None なら ge.METHODS
 
     Returns:
         行 手法 × 列 要約 の DataFrame。列は 28 群の単純平均（= rate_mae × 100）・人口加重平均・最小・最大・
@@ -701,8 +710,9 @@ def group_fit_summary(fit: pd.DataFrame, pop: FloatArr) -> pd.DataFrame:
     mae = sub.pivot(index="d", columns="method_key", values="mae_pt")
     floor = sub.pivot(index="d", columns="method_key", values="floor_pt")
     w = np.asarray(pop, dtype=np.float64) / float(np.sum(pop))
-    labels = {m.key: m.label for m in ge.METHODS} | {ATUS_KEY: ATUS_LABEL}
-    keys = [m.key for m in ge.METHODS if m.key in mae.columns] + ([ATUS_KEY] if ATUS_KEY in mae.columns else [])
+    ms = _methods(methods)
+    labels = {m.key: m.label for m in ms} | {ATUS_KEY: ATUS_LABEL}
+    keys = [m.key for m in ms if m.key in mae.columns] + ([ATUS_KEY] if ATUS_KEY in mae.columns else [])
     rows: list[dict[str, Any]] = []
     for key in keys:
         y = mae[key].to_numpy(dtype=np.float64)
@@ -751,7 +761,7 @@ class SlotErrors:
     floor: dict[str, FloatArr]
 
 
-def slot_errors(pools: dict[str, IntArr], tgt: dict[str, Any]) -> SlotErrors:
+def slot_errors(pools: dict[str, IntArr], tgt: dict[str, Any], methods: list[Any] | None = None) -> SlotErrors:
     """手法ごとに、全国曲線と群別のセルの時刻別の誤差を計算する
 
     床は group_rate_fit の Note と同じ（教師の標本誤差の分散 V と、プールの二項の分散 A*(1 − A*)/M を足し、
@@ -760,9 +770,10 @@ def slot_errors(pools: dict[str, IntArr], tgt: dict[str, Any]) -> SlotErrors:
     Args:
         pools: 手法の key → 評価のプール (28, M, 96)
         tgt: 教師（st.load_stula_targets()）。group_rates_var が要る
+        methods: 計算する手法。None なら ge.METHODS
 
     Returns:
-        SlotErrors。手法は METHODS の順
+        SlotErrors。手法は methods の順
 
     Raises:
         ValueError: tgt に group_rates_var が無いとき
@@ -775,7 +786,7 @@ def slot_errors(pools: dict[str, IntArr], tgt: dict[str, Any]) -> SlotErrors:
     national: dict[str, FloatArr] = {}
     group: dict[str, FloatArr] = {}
     floor: dict[str, FloatArr] = {}
-    for method in ge.METHODS:
+    for method in _methods(methods):
         if method.key not in pools:
             continue
         pool = np.asarray(pools[method.key], dtype=np.int64)
@@ -811,7 +822,7 @@ def slot_wmape(se: SlotErrors, pop: FloatArr) -> dict[str, FloatArr]:
     return out
 
 
-def top_slot_cells(se: SlotErrors, n: int = 5) -> pd.DataFrame:
+def top_slot_cells(se: SlotErrors, n: int = 5, methods: list[Any] | None = None) -> pd.DataFrame:
     """手法ごとに、群別のセル（群 × 活動 × スロット）を |誤差| の大きい順に n 個並べる
 
     隣のスロットも別のセルとして数える（抑制しない。slot_rate_errors の Top-k と同じ決め方）。
@@ -819,11 +830,12 @@ def top_slot_cells(se: SlotErrors, n: int = 5) -> pd.DataFrame:
     Args:
         se: slot_errors の戻り値
         n: 手法あたりのセルの数
+        methods: 手法の名前を引く list。None なら ge.METHODS
 
     Returns:
         列 手法・順位・群・活動・時刻・A*（pt）・誤差（pt）・床（pt）・誤差 ÷ 床 の DataFrame
     """
-    labels = {m.key: m.label for m in ge.METHODS}
+    labels = {m.key: m.label for m in _methods(methods)}
     rows: list[dict[str, Any]] = []
     for key, err in se.group.items():
         order = np.argsort(-np.abs(np.nan_to_num(err)), axis=None)[:n]
@@ -836,7 +848,7 @@ def top_slot_cells(se: SlotErrors, n: int = 5) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def cells_above_floor(se: SlotErrors, factor: float = 2.5) -> pd.Series:
+def cells_above_floor(se: SlotErrors, factor: float = 2.5, methods: list[Any] | None = None) -> pd.Series:
     """手法ごとに、|誤差| が床の factor 倍を超えるセルの割合（28 群 × 12 活動 × 96 スロットのうち）
 
     床は E|誤差| なので、正規分布なら factor = 2.5 がおよそ 2σ に当たる（E|Z| = 0.80σ）。
@@ -844,27 +856,29 @@ def cells_above_floor(se: SlotErrors, factor: float = 2.5) -> pd.Series:
     Args:
         se: slot_errors の戻り値
         factor: 床の何倍を超えたら数えるか
+        methods: 手法の名前を引く list。None なら ge.METHODS
 
     Returns:
         手法の名前 → 割合（0〜1）
     """
-    labels = {m.key: m.label for m in ge.METHODS}
+    labels = {m.key: m.label for m in _methods(methods)}
     return pd.Series({labels[k]: float(np.mean(np.abs(e) > factor * se.floor[k])) for k, e in se.group.items()},
                      name=f"床の {factor:g} 倍を超えるセルの割合")
 
 
-def save_slot_errors(se: SlotErrors, seed: int = sc.SEED) -> Path:
+def save_slot_errors(se: SlotErrors, seed: int = sc.SEED, name: str = "slot_errors") -> Path:
     """SlotErrors を npz に書く（キー a_star・national_truth・national__{key}・group__{key}・floor__{key}）
 
     Args:
         se: slot_errors の戻り値
         seed: 種（ファイル名に使う）
+        name: ファイル名の頭（候補モデルの比較は eval_candidates_slot_errors）
 
     Returns:
         書いたファイルのパス
     """
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = OUT_DIR / f"slot_errors_seed{seed}.npz"
+    path = OUT_DIR / f"{name}_seed{seed}.npz"
     arrays: dict[str, FloatArr] = {"a_star": se.a_star, "national_truth": se.national_truth}
     for name, d in (("national", se.national), ("group", se.group), ("floor", se.floor)):
         arrays |= {f"{name}__{k}": v for k, v in d.items()}
@@ -957,19 +971,20 @@ def pool_pair_values(pool: IntArr) -> dict[str, float]:
     return pair_values(arr.reshape(-1, arr.shape[2]), np.repeat(np.arange(arr.shape[0]), arr.shape[1]))
 
 
-def pair_sampling_check(table: pd.DataFrame, seed: int = sc.SEED) -> pd.DataFrame:
+def pair_sampling_check(table: pd.DataFrame, seed: int = sc.SEED, methods: list[Any] | None = None) -> pd.DataFrame:
     """全組み合わせの値（一覧）と、採点 CSV の 2 万組の抜き出しの値を並べる
 
     Args:
         table: Overview.table
         seed: 種
+        methods: 並べる手法。None なら ge.METHODS
 
     Returns:
         行 手法、列 (指標の label, 全組み合わせ / 抜き出し) の DataFrame
     """
     specs = [s for s in METRICS if s.key in PAIR_METRICS]
     rows: dict[str, dict[tuple[str, str], float]] = {}
-    for method in ge.METHODS:
+    for method in _methods(methods):
         csv = score_csv_path(method, seed)
         sub = table.loc[table["method_key"] == method.key]
         if sub.empty or not csv.exists():
@@ -1005,7 +1020,8 @@ class PairDistributions:
         return float((dist * h).sum() / h.sum())
 
 
-def pair_distributions(pools: dict[str, IntArr], with_atus: bool = True) -> PairDistributions:
+def pair_distributions(pools: dict[str, IntArr], with_atus: bool = True,
+                       methods: list[Any] | None = None) -> PairDistributions:
     """全手法（と ATUS 平日）の、個票間のハミング距離の分布を全組み合わせから求める
 
     Note:
@@ -1014,6 +1030,7 @@ def pair_distributions(pools: dict[str, IntArr], with_atus: bool = True) -> Pair
     Args:
         pools: ge.load_pools の 1 つ目。key → プール (28, M, 96)
         with_atus: False なら ATUS 平日を計算しない
+        methods: 計算する手法。None なら ge.METHODS
 
     Returns:
         PairDistributions
@@ -1028,7 +1045,7 @@ def pair_distributions(pools: dict[str, IntArr], with_atus: bool = True) -> Pair
         by_group[key] = np.asarray(im.group_hamming_mean_exact(sched, groups, sc.sm.D_GROUPS), dtype=np.float64)
         n_per_group[key] = np.bincount(groups, minlength=sc.sm.D_GROUPS).astype(np.int64)
 
-    for method in ge.METHODS:
+    for method in _methods(methods):
         if method.key not in pools:
             continue
         pool = np.asarray(pools[method.key], dtype=np.int64)
@@ -1117,23 +1134,28 @@ class Overview:
         table: 縦持ちの一覧表。列 method_key・method・category・metric・label・value
         checks: 手法ごとの出どころ。列 method・score_csv・pool・n_per_group・csv_vs_pool_max_diff
         missing: プールか採点 CSV が無くて飛ばした手法の key
+        methods: 並べた手法（列の順もこれで決める）
     """
     table: pd.DataFrame
     checks: pd.DataFrame
     missing: list[str]
+    methods: list[Any] = dataclasses.field(default_factory=lambda: list(ge.METHODS))
 
 
-def build_overview(seed: int = sc.SEED, with_atus: bool = True) -> Overview:
-    """11 手法（と ATUS の目盛り）の一覧表を作る
+def build_overview(seed: int = sc.SEED, with_atus: bool = True, methods: list[Any] | None = None) -> Overview:
+    """手法（既定は 11 手法）と ATUS の目盛りの一覧表を作る
 
     Args:
         seed: 種
         with_atus: False なら ATUS の目盛りを計算しない（テスト用に速くする）
+        methods: 並べる手法（group_eval_data.Method の list）。None なら ge.METHODS。
+            候補モデルの比較は ge.CANDIDATE_METHODS
 
     Returns:
         Overview
     """
-    pools, missing = ge.load_pools(seed)                 # Pre/Fine は ckpt の SHA-256 を照合して読む
+    methods = list(ge.METHODS) if methods is None else list(methods)
+    pools, missing = ge.load_pools(seed, methods)        # Pre/Fine は ckpt の SHA-256 を照合して読む
     refs = ge.load_refs()
     tgt = sc.st.load_stula_targets()
     pop = np.asarray(refs["pop"], dtype=np.float64)
@@ -1142,7 +1164,7 @@ def build_overview(seed: int = sc.SEED, with_atus: bool = True) -> Overview:
     g3_keys = [s.key for s in METRICS if s.source == "g3"]
     values: dict[str, dict[str, float]] = {}
     checks: list[dict[str, Any]] = []
-    for method in ge.METHODS:
+    for method in methods:
         if method.key not in pools:
             continue
         csv = score_csv_path(method, seed)
@@ -1161,27 +1183,30 @@ def build_overview(seed: int = sc.SEED, with_atus: bool = True) -> Overview:
     if with_atus:
         values[ATUS_KEY] = atus_reference(pop)
 
-    labels = {m.key: m.label for m in ge.METHODS} | {ATUS_KEY: ATUS_LABEL}
+    labels = {m.key: m.label for m in methods} | {ATUS_KEY: ATUS_LABEL}
     rows = [{"method_key": mk, "method": labels[mk], "category": s.category, "metric": s.key, "label": s.label,
              "value": vals[s.key]} for mk, vals in values.items() for s in METRICS]
-    return Overview(pd.DataFrame(rows), pd.DataFrame(checks), missing)
+    return Overview(pd.DataFrame(rows), pd.DataFrame(checks), missing, methods)
 
 
-def method_order(table: pd.DataFrame) -> list[str]:
-    """表の列の順（METHODS の順、最後に ATUS）"""
+def method_order(table: pd.DataFrame, methods: list[Any] | None = None) -> list[str]:
+    """表の列の順（methods の順、最後に ATUS）。methods が None なら ge.METHODS"""
+    methods = list(ge.METHODS) if methods is None else methods
     present = set(table["method_key"])
-    keys = [m.key for m in ge.METHODS if m.key in present] + ([ATUS_KEY] if ATUS_KEY in present else [])
-    labels = {m.key: m.label for m in ge.METHODS} | {ATUS_KEY: ATUS_LABEL}
+    keys = [m.key for m in methods if m.key in present] + ([ATUS_KEY] if ATUS_KEY in present else [])
+    labels = {m.key: m.label for m in methods} | {ATUS_KEY: ATUS_LABEL}
     return [labels[k] for k in keys]
 
 
-def wide(table: pd.DataFrame, category: str, drop_empty_atus: bool = True) -> pd.DataFrame:
+def wide(table: pd.DataFrame, category: str, drop_empty_atus: bool = True,
+         methods: list[Any] | None = None) -> pd.DataFrame:
     """1 つの分類の指標を、行 指標 × 列 手法 の表にする
 
     Args:
         table: Overview.table
         category: CATEGORIES のどれか
         drop_empty_atus: True なら、ATUS の値がすべて NaN のときに ATUS の列を落とす
+        methods: 列の順を決める手法の list。None なら ge.METHODS（候補モデルでは Overview.methods を渡す）
 
     Returns:
         行 指標の label（METRICS の順）× 列 手法の label の DataFrame
@@ -1189,7 +1214,7 @@ def wide(table: pd.DataFrame, category: str, drop_empty_atus: bool = True) -> pd
     sub = table.loc[table["category"] == category]
     piv = sub.pivot(index="label", columns="method", values="value")
     order = [s.label for s in METRICS if s.category == category]
-    piv = piv.reindex(index=order, columns=method_order(table))
+    piv = piv.reindex(index=order, columns=method_order(table, methods))
     if drop_empty_atus and ATUS_LABEL in piv.columns and bool(piv[ATUS_LABEL].isna().all()):
         piv = piv.drop(columns=ATUS_LABEL)
     piv.columns.name = None
@@ -1225,12 +1250,15 @@ def change_direction(pre: float, fine: float, direction: str) -> str:
     return "良い向き" if gain > 0 else "悪い向き"
 
 
-def pre_fine_change(table: pd.DataFrame, categories: tuple[str, ...] = CATEGORIES) -> pd.DataFrame:
+def pre_fine_change(table: pd.DataFrame, categories: tuple[str, ...] = CATEGORIES,
+                    model_labels: dict[str, str] | None = None) -> pd.DataFrame:
     """モデルごとの Pre-trained → Fine-tuned の変化
 
     Args:
         table: Overview.table
         categories: 対象の分類
+        model_labels: Arm のキー → モデルの名前。None なら mp.ARMS と ge.MODEL_LABELS。
+            Pre と Fine の両方がそろうモデルだけが行になる（候補モデルでは ge.CANDIDATE_LABELS）
 
     Returns:
         列 分類・指標・モデル・Pre-trained・Fine-tuned・Fine − Pre・向き の DataFrame
@@ -1238,29 +1266,35 @@ def pre_fine_change(table: pd.DataFrame, categories: tuple[str, ...] = CATEGORIE
     val: dict[tuple[str, str], float] = {
         (str(mk), str(mt)): float(v)
         for mk, mt, v in zip(table["method_key"], table["metric"], table["value"], strict=True)}
+    labels = {m: ge.MODEL_LABELS[m] for m in mp.ARMS} if model_labels is None else model_labels
     rows = []
     for spec in METRICS:
         if spec.category not in categories:
             continue
-        for model in mp.ARMS:
+        for model, model_label in labels.items():
             pre_key, fine_key = (f"{model}_pre", spec.key), (f"{model}_fine", spec.key)
             if pre_key not in val or fine_key not in val:
                 continue
             pre, fine = val[pre_key], val[fine_key]
-            rows.append({"分類": spec.category, "指標": spec.label, "モデル": ge.MODEL_LABELS[model],
+            rows.append({"分類": spec.category, "指標": spec.label, "モデル": model_label,
                          "Pre-trained": pre, "Fine-tuned": fine, "Fine − Pre": fine - pre,
                          "向き": change_direction(pre, fine, spec.direction)})
     return pd.DataFrame(rows)
 
 
-def save(overview: Overview, seed: int = sc.SEED) -> tuple[Path, Path]:
+def save(overview: Overview, seed: int = sc.SEED, name: str = "eval_overview") -> tuple[Path, Path]:
     """一覧表と指標の一覧を CSV に書く
+
+    Args:
+        overview: build_overview の戻り値
+        seed: 種
+        name: 一覧表のファイル名の頭（候補モデルの比較は eval_candidates）
 
     Returns:
         (一覧表のパス, 指標の一覧のパス)
     """
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    table_path = OUT_DIR / f"eval_overview_seed{seed}.csv"
+    table_path = OUT_DIR / f"{name}_seed{seed}.csv"
     catalog_path = OUT_DIR / "metric_catalog.csv"
     overview.table.to_csv(table_path, index=False)
     metric_catalog().to_csv(catalog_path, index=False)
