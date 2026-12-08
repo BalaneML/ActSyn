@@ -37,6 +37,10 @@ flowchart TD
     MR --> UM["us_jp_models()<br/>縮み率の行"]
     GR --> EOP["eop / ugp の図（rows=…）"]
     MR --> EOP
+    SE["eo.slot_errors(...)<br/>se.national_truth・se.national"] --> NR["national_rate_panels(se, rows, title)<br/>全国の時刻別行動者率（%）"]
+    GR --> NR
+    RN["outputs/generated/{stem}_rates.npz（種 42〜46）"] --> SN["seed_national_rates(arm, stage, seeds)<br/>(種, 12, 96) %"]
+    SN -- "帯" --> NR
 ```
 """
 from __future__ import annotations
@@ -83,6 +87,7 @@ PRE_OF: dict[str, str] = {
 FAMILY_COLORS: dict[str, str] = {"基準": "#191919", "GAN 系（P01〜P04）": "#f47230", "P06 Attention": "#00b894",
                                  "P07 敵対的損失": "#257de0", "P08 損失の改良": "#6a4ce2"}
 INK = eop.INK
+TRUTH_COLOR = "#a6a6a6"                 # A* の太線（LSTM の基準の黒い細線と、太さと色で分ける）
 ATUS_COLOR = eop.ATUS_COLOR
 BASE_COLOR = eop.BASE_COLOR
 # P07 の 3 つの敵対的損失（参照パレットの 1〜3）と、γ の順序の色（参照パレットの青の段 250・400・550・650）
@@ -380,6 +385,93 @@ def gradient_panels(histories: dict[str, pd.DataFrame], window: int = 25) -> Fig
     handles.append(Line2D([], [], color=ATUS_COLOR, lw=1.5, label="γ=0（rate_mse の行だけ）"))
     fig.legend(handles=handles, loc="outside lower center", ncol=len(handles), frameon=False, fontsize=8.5)
     fig.suptitle(f"P07 の学習の記録（直前 {window} step の移動平均）", fontsize=12)
+    return fig
+
+
+# ------------------------------------------------------------
+# 図 3.11b：全国の時刻別行動者率（誤差でなく率そのもの、2026-12-08）
+# ------------------------------------------------------------
+BAND_SEEDS: tuple[int, ...] = (42, 43, 44, 45, 46)
+
+
+def seed_national_rates(arm: str, stage: str, seeds: tuple[int, ...] = BAND_SEEDS) -> np.ndarray | None:
+    """種ごとの全国の時刻別行動者率（%）。保存済みの *_rates.npz を日本の推定人口で畳む
+
+    Args:
+        arm: Arm のキー
+        stage: "pre" / "fine"
+        seeds: 種
+
+    Returns:
+        (種, 12, 96) の %。どれかの種の *_rates.npz が手元に無ければ None（帯を描かない）
+    """
+    tgt = sc.st.load_stula_targets()
+    adapter = sc.load_adapter(mp.adapter_name(arm), sc.SEED, "cpu")
+    out = []
+    for seed in seeds:
+        path = sc.RATES_DIR / f"{mp.arm_stem(adapter, arm, stage, seed)}_rates.npz"
+        if not path.exists():
+            return None
+        with np.load(path) as z:
+            rates = np.asarray(z["rates"], dtype=np.float64)
+        out.append(100.0 * np.asarray(sc.cur.weighted_slot_rates(rates, tgt), dtype=np.float64))
+    return np.stack(out)
+
+
+def national_rate_panels(se: eo.SlotErrors, rows: list[eop.ModelRow], title: str = "",
+                         band_seeds: tuple[int, ...] = BAND_SEEDS) -> Figure:
+    """全国の時刻別行動者率（%）を、教師 A* と重ねて活動 1 つ = パネル 1 枚で描く
+
+    灰色の太線 = A*（モデルの線の下に描く）、破線 = Pre-trained、実線 = Fine-tuned（どちらも種 42）、色 = モデル。Fine-tuned の帯は
+    band_seeds の最小〜最大で、全種の *_rates.npz が手元にあるモデルだけに描く
+
+    Args:
+        se: eo.slot_errors の戻り値（種 42 の誤差。率 = A* + 誤差 ÷ 100）
+        rows: 描くモデル（group_rows(name) など）
+        title: 図のタイトルの後ろに足す文字（例: 組の名前）
+        band_seeds: 帯に使う種。空なら帯を描かない
+
+    Returns:
+        Figure
+    """
+    truth = 100.0 * se.national_truth                                         # (12, 96) %
+    x = np.arange(truth.shape[1])
+    bands: dict[str, np.ndarray] = {}
+    if band_seeds:
+        for row in rows:
+            key = row.key_of("fine")
+            if key is not None and key in se.national:
+                band = seed_national_rates(row.name, "fine", band_seeds)
+                if band is not None:
+                    bands[row.name] = band
+    fig, axes = plt.subplots(4, 3, figsize=(15, 13), sharex=True, layout="constrained")
+    for c, ax in enumerate(axes.flat):
+        ax.plot(x, truth[c], color=TRUTH_COLOR, lw=3.5, solid_capstyle="round", zorder=2)
+        for row in rows:
+            for key, stage in row.keys:
+                if key not in se.national:
+                    continue
+                pre = stage == "pre"
+                ax.plot(x, truth[c] + se.national[key][c], color=row.color, ls="--" if pre else "-",
+                        lw=1.0 if pre else 1.5, alpha=0.85 if pre else 1.0, zorder=4)
+            if row.name in bands:
+                ax.fill_between(x, bands[row.name][:, c].min(0), bands[row.name][:, c].max(0), color=row.color,
+                                alpha=0.15, lw=0, zorder=3)
+        ax.set_title(ge.ACT_JA[c], fontsize=11, loc="left")
+        ax.set_ylim(bottom=0)
+        ax.set_xticks(eop.SLOT_TICKS, eop.SLOT_TICK_LABELS)
+        ax.set_xlim(-0.5, 95.5)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("行動者率（%）")
+    handles: list[Any] = [Line2D([], [], color=TRUTH_COLOR, lw=3.5, label="A*（日本の公表値）")]
+    handles += [Line2D([], [], color=r.color, lw=1.5, label=r.title) for r in rows
+                if any(k in se.national for k, _ in r.keys)]
+    handles += [Line2D([], [], color=INK, ls="--", lw=1.0, label="Pre-trained"),
+                Line2D([], [], color=INK, lw=1.5, label="Fine-tuned")]
+    if bands:
+        handles.append(Patch(color=INK, alpha=0.25, label=f"帯：種 {band_seeds[0]}〜{band_seeds[-1]} の最小〜最大"))
+    fig.legend(handles=handles, loc="outside lower center", ncol=min(len(handles), 5), frameon=False, fontsize=10)
+    fig.suptitle("全国の時刻別行動者率" + title, fontsize=14)
     return fig
 
 
