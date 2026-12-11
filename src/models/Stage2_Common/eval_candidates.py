@@ -78,14 +78,16 @@ TABLE_NAME = "eval_candidates"          # outputs/eval_overview/eval_candidates_
 PRE_OF: dict[str, str] = {
     "timegan_sup": "timegan_pre",
     "attn_lstm_omega_gnb0.3": "attn_lstm_pre",
+    "tf_ar_omega_gnb0.3": "tf_ar_pre",
     **{k: "advft_gan_none_pre" for k in mp.CANDIDATE_ARMS if k.startswith(("advft_gan_adv_", "advft_gan_fm_"))},
     **{k: "advft_pf_none_pre" for k in mp.CANDIDATE_ARMS if k.startswith("advft_pf_pf_")},
 }
 
 # 系統の色。行の名前で手法を見分けるので、色は系統をまとめる補助（dataviz の参照パレットの 1〜3 は
-# validate_palette.js --pairs all で合格、2026-12-06。P08 の 7 番の紫は未検証、2026-12-08）。基準（LSTM・GRU・SA）は文字の色
+# validate_palette.js --pairs all で合格、2026-12-06。P08 の 7 番の紫は未検証、2026-12-08。P09 の #d6336c も未検証、2026-12-12）。基準（LSTM・GRU・SA）は文字の色
 FAMILY_COLORS: dict[str, str] = {"基準": "#191919", "GAN 系（P01〜P04）": "#f47230", "P06 Attention": "#00b894",
-                                 "P07 敵対的損失": "#257de0", "P08 損失の改良": "#6a4ce2"}
+                                 "P07 敵対的損失": "#257de0", "P08 損失の改良": "#6a4ce2",
+                                 "P09 Transformer": "#d6336c"}
 INK = eop.INK
 TRUTH_COLOR = "#a6a6a6"                 # A* の太線（LSTM の基準の黒い細線と、太さと色で分ける）
 ATUS_COLOR = eop.ATUS_COLOR
@@ -104,6 +106,8 @@ def family_of(arm: str) -> str:
         return "基準"
     if arm == "attn_lstm_omega_gnb0.3":
         return "P08 損失の改良"
+    if arm.startswith("tf_ar"):
+        return "P09 Transformer"
     if arm.startswith("attn_"):
         return "P06 Attention"
     if arm.startswith("advft_") and arm != "advft_gan_none":
@@ -770,6 +774,7 @@ PANEL_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
     "p07_fm": ("P07 §3-C fm", ("lstm", "advft_gan_none", *[f"advft_gan_fm_gam{g:g}" for g in GAMMAS])),
     "p07_pf": ("P07 D pf", ("lstm", "advft_pf_none", *[f"advft_pf_pf_gam{g:g}" for g in GAMMAS])),
     "p08": ("P08 L_agg^ω＋GNB", ("lstm", "attn_lstm", "attn_lstm_omega_gnb0.3")),
+    "p09": ("P09 Transformer", ("lstm", "attn_lstm", "attn_lstm_omega_gnb0.3", "tf_ar", "tf_ar_omega_gnb0.3")),
 }
 
 

@@ -125,6 +125,11 @@ CANDIDATE_ARMS: dict[str, Arm] = {
     # Pre-trained は attn_lstm と同じ
     "attn_lstm_omega_gnb0.3": Arm(sc.Stage2Settings(agg_weight="var", agg_rate="prob", gnb_alpha=0.3), "cpu",
                                   model="attn_lstm", stages=("fine",)),
+    # P09（2026-12-12）：自己回帰 Transformer。tf_ar は Pre-trained と素の Stage 2（λ = 0.01）、
+    # tf_ar_omega_gnb0.3 は P08 と同じ Stage 2 の設定で生成器だけを替えたもの（Pre-trained は tf_ar と同じ）
+    "tf_ar": Arm(sc.Stage2Settings(), "cpu"),
+    "tf_ar_omega_gnb0.3": Arm(sc.Stage2Settings(agg_weight="var", agg_rate="prob", gnb_alpha=0.3), "cpu",
+                              model="tf_ar", stages=("fine",)),
 }
 
 

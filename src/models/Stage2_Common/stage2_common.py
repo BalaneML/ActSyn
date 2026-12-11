@@ -80,7 +80,8 @@ flowchart TD
                          gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup /
                          rcgan_{bce,wgan}_ch{128,64} /
                          attn_lstm / attn_gru / attn_{lstm,gru}_dot / attn_{lstm,gru}_multihead /
-                         advft_lstm_none / advft_gan_none / advft_gan_adv / advft_gan_fm / advft_pf_none / advft_pf_pf）
+                         advft_lstm_none / advft_gan_none / advft_gan_adv / advft_gan_fm / advft_pf_none / advft_pf_pf /
+                         tf_ar）
         --seed S         種（Pre-trained の ckpt と Stage 2 の乱数）
         --zero-shot      学習せず Pre-trained を採点する（E0）
         --lam V          リハーサルの重み λ（既定 0.01、暫定）
@@ -94,7 +95,7 @@ flowchart TD
         --agg-weight W   L_agg のセルの重み。none（既定、ω = 1）/ var（ω ∝ 1 / (V + σ₀²)、保存名に _wvar{σ₀}）
         --sigma0 V       --agg-weight var の下限 σ₀（比、既定 0.001 = 0.1 pt）
         --agg-rate R     Â の作り方。onehot（既定）/ prob（予測確率の群平均、保存名に _prate）。
-                         adapter が sample_relaxed_probs を実装しているモデル（lstm・gru_minimal・attn_*）だけ
+                         adapter が sample_relaxed_probs を実装しているモデル（lstm・gru_minimal・attn_*・tf_ar）だけ
         --lr V           学習率（既定 1e-3）。既定と違えば保存名に _lr{値} が付く。
                          ★約束事では全モデル 1e-3。DDPM（幅 32）だけ 1e-4 にした（2026-11-01、ユーザー決定）。
                          新しく作る AdamW の 1 回目の更新で、1e-3 だと Pre-trained が崩れるため
@@ -202,6 +203,8 @@ MODEL_ADAPTERS: dict[str, Path] = {
     **{name: REPO_ROOT / "src" / "models" / "AdversarialFT" / "stage2_adapter.py"
        for name in ("advft_lstm_none", "advft_gan_none", "advft_gan_adv", "advft_gan_fm",
                     "advft_pf_none", "advft_pf_pf")},
+    # P09 自己回帰 Transformer（decoder-only、2026-12-12）。P08 の生成器を置き換える候補
+    "tf_ar": REPO_ROOT / "src" / "models" / "TransformerAR" / "stage2_adapter.py",
 }
 
 # 採点（GRU・LSTM の Stage 2 と同じ）
