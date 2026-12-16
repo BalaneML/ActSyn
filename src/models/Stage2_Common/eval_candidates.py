@@ -480,6 +480,87 @@ def national_rate_panels(se: eo.SlotErrors, rows: list[eop.ModelRow], title: str
 
 
 # ------------------------------------------------------------
+# 図 3.11c：全国の時刻別行動者率を 2 つの縦軸で（ATUS つき、2026-12-09）
+# ------------------------------------------------------------
+STULA_LINE_COLOR = "#191919"            # 社会生活基本調査（A*）の太い黒線
+DUAL_AXIS_MODELS: tuple[str, ...] = ("lstm", "gru_minimal", "attn_lstm_omega_gnb0.3")
+DUAL_AXIS_TITLES: dict[str, str] = {"attn_lstm_omega_gnb0.3": "新手法"}   # Pre = P06、Fine = P08
+RIGHT_AXIS_ALPHA = 0.3                  # 右軸（0〜100%）に重ねる線の濃さ
+
+
+def dual_axis_rows() -> list[eop.ModelRow]:
+    """2 軸の図に描くモデルの行：LSTM・GRU・P06＋08（Pre = attn_lstm_pre、Fine = P08）
+
+    Returns:
+        行の list（色は GROUP_PALETTE の順）
+    """
+    rows = pick_rows(DUAL_AXIS_MODELS, borrow_pre=True)
+    return [dataclasses.replace(r, title=DUAL_AXIS_TITLES.get(r.name, r.title)) for r in rows]
+
+
+def national_rate_dual_axis_panels(se: eo.SlotErrors, rows: list[eop.ModelRow],
+                                   atus_national: np.ndarray, title: str = "") -> Figure:
+    """全国の時刻別行動者率（%）を、左右 2 つの縦軸で同じ線を 2 組ずつ描く（活動 1 つ = パネル 1 枚）
+
+    左軸は活動ごとの目盛り（上限 = パネル内の全線の最大 × 1.05）、右軸は 0〜100% 固定。右軸の組は細く薄い線で、
+    左軸の組の後ろに描く。線は下から 社会生活基本調査（A*、黒の太線）→ ATUS（灰の破線）→ Pre-trained（色の破線）
+    → Fine-tuned（色の実線）の順に重ねる。モデルはすべて種 42。種の帯は描かない
+
+    Args:
+        se: eo.slot_errors の戻り値（率 = A* + 誤差 ÷ 100）
+        rows: 描くモデル（dual_axis_rows() など）
+        atus_national: ATUS の全国曲線（群内 TUFINLWGT・群間は日本の推定人口で加重）, (12, 96) の %
+        title: 図のタイトルの後ろに足す文字
+
+    Returns:
+        Figure
+    """
+    truth = 100.0 * se.national_truth                                         # (12, 96) %
+    x = np.arange(truth.shape[1])
+    # 描く線：(率 (12, 96), 色, 線種, 左軸の太さ, 右軸の太さ, 左軸の zorder)
+    lines: list[tuple[np.ndarray, str, str, float, float, int]] = [
+        (truth, STULA_LINE_COLOR, "-", 3.5, 1.2, 2),
+        (np.asarray(atus_national, dtype=np.float64), eop.ATUS_COLOR, "--", 1.5, 0.8, 3),
+    ]
+    for row in rows:
+        for key, stage in row.keys:
+            if key not in se.national:
+                continue
+            pre = stage == "pre"
+            lines.append((truth + se.national[key], row.color, "--" if pre else "-",
+                          1.0 if pre else 1.5, 0.6 if pre else 0.8, 4 if pre else 5))
+    fig, axes = plt.subplots(4, 3, figsize=(15, 13), sharex=True, layout="constrained")
+    for c, ax in enumerate(axes.flat):
+        twin = ax.twinx()
+        ax.set_zorder(twin.get_zorder() + 1)                                  # 左軸の線を右軸の線の前に出す
+        ax.patch.set_visible(False)
+        for rate, color, ls, lw_left, lw_right, z in lines:
+            ax.plot(x, rate[c], color=color, ls=ls, lw=lw_left, solid_capstyle="round", zorder=z)
+            twin.plot(x, rate[c], color=color, ls=ls, lw=lw_right, alpha=RIGHT_AXIS_ALPHA, zorder=z)
+        top = max(float(np.nanmax(rate[c])) for rate, *_ in lines)
+        ax.set_ylim(0, 1.05 * top if top > 0 else 1.0)
+        twin.set_ylim(0, 100)
+        twin.set_yticks([0, 25, 50, 75, 100])
+        ax.set_title(ge.ACT_JA[c], fontsize=11, loc="left")
+        ax.set_xticks(eop.SLOT_TICKS, eop.SLOT_TICK_LABELS)
+        ax.set_xlim(-0.5, 95.5)
+        if c % axes.shape[1] == axes.shape[1] - 1:
+            twin.set_ylabel("行動者率（%、0〜100）")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("行動者率（%）")
+    handles: list[Any] = [Line2D([], [], color=STULA_LINE_COLOR, lw=3.5, label="社会生活基本調査（A*）"),
+                          Line2D([], [], color=eop.ATUS_COLOR, ls="--", lw=1.5, label="ATUS（日本の人口で加重）")]
+    handles += [Line2D([], [], color=r.color, lw=1.5, label=r.title) for r in rows
+                if any(k in se.national for k, _ in r.keys)]
+    handles += [Line2D([], [], color=INK, ls="--", lw=1.0, label="Pre-trained"),
+                Line2D([], [], color=INK, lw=1.5, label="Fine-tuned"),
+                Line2D([], [], color=INK, lw=0.8, alpha=RIGHT_AXIS_ALPHA, label="薄い線：右軸（0〜100%）")]
+    fig.legend(handles=handles, loc="outside lower center", ncol=4, frameon=False, fontsize=10)
+    fig.suptitle("全国の時刻別行動者率" + title, fontsize=14)
+    return fig
+
+
+# ------------------------------------------------------------
 # 図 4：P06 の種の幅
 # ------------------------------------------------------------
 # 採点 CSV の名前の Stage 1 の印（adapter.stage1_tag と同じ。ckpt を読まずに CSV を引くため書いておく）
