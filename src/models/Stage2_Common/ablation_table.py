@@ -16,10 +16,10 @@ ablation_table.py
 | Daily part. MAE (pt) | 採点 CSV の daily_participation / exact_mae / all |
 | Switches | 採点 CSV の sequence / switch_mean / all |
 
-★eval_overview（と、それを読む p08_page_data）は import しない。eval_overview は group_eval_data を経由して
-  make_eval_pools.ARMS の全キーにラベルを求め、ラベルの無い Arm があると import の時点で止まるため
-  （2026-12-18 時点の gan_minimal_adamw_*）。CSV の引き方と床の式は、それぞれ eval_overview.lookup・
-  p08_page_data.floor_cells / floor_ratios と同じにしてある。
+★eval_overview（と、それを読む p08_page_data）は import しない。書いた時点（2026-12-18）では、
+  make_eval_pools.ARMS にラベルの無い Arm（gan_minimal_adamw_*）があり、eval_overview が import の時点で止まったため。
+  同じ日に ARMS の GAN を gan_minimal_adamw_final に差し替えて直したが、この表は依存を増やさないためにそのままにしてある。
+  CSV の引き方と床の式は、それぞれ eval_overview.lookup・p08_page_data.floor_cells / floor_ratios と同じにしてある。
 
 データフロー:
 

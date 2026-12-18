@@ -5,7 +5,7 @@ group_eval_data.py
 （2026-11-30 の計画の手順 2）。計算はここに置き、notebook は呼び出しと図だけにする。
 
 比べる手法（METHODS の順）:
-    LSTM・VAE・GAN（最終 epoch から）・DDPM（幅 32、Fine は学習率 1e-4）の Pre-trained / Fine-tuned と、
+    LSTM・VAE・GAN（Stage 1 は AdamW、最終 epoch から）・DDPM（幅 32、Fine は学習率 1e-4）の Pre-trained / Fine-tuned と、
     比較 a の SA（ルールあり、K = 10⁵、群あたり 100 本）。
     DDPM のプールは SQUID で作る（jobs/ddpm_eval_pools.sh）。無ければ飛ばして、その旨を返す。
 
@@ -69,7 +69,7 @@ class Method:
     stage: str
 
 
-MODEL_LABELS: dict[str, str] = {"lstm": "LSTM", "vae_minimal": "VAE", "gan_minimal_final": "GAN",
+MODEL_LABELS: dict[str, str] = {"lstm": "LSTM", "vae_minimal": "VAE", "gan_minimal_adamw_final": "GAN",
                                 "ddpm_minimal": "DDPM", "gru_minimal": "GRU"}
 STAGE_LABELS: dict[str, str] = {"pre": "Pre-trained", "fine": "Fine-tuned"}
 METHODS: list[Method] = [

@@ -4,7 +4,7 @@ eval_overview.py
 評価の基盤：比べる 11 手法 × 指標の一覧表を作る（2026-11-30 のユーザー決定で新設）
 
 比べる手法は group_eval_data.METHODS と同じ 9 つ:
-    LSTM・VAE・GAN（最終 epoch から）・DDPM（幅 32、Fine は学習率 1e-4）の Pre-trained / Fine-tuned と、
+    LSTM・VAE・GAN（Stage 1 は AdamW、最終 epoch から）・DDPM（幅 32、Fine は学習率 1e-4）の Pre-trained / Fine-tuned と、
     比較 a の SA（ルールあり、K = 10⁵、群あたり 100 本）。
 
 値の出どころは 2 つ:

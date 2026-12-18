@@ -31,7 +31,7 @@ flowchart TD
     .venv/bin/python src/models/Stage2_Common/make_eval_pools.py --model ddpm_minimal --stage both --device cuda
 
     フラグ:
-        --model M      ARMS・CANDIDATE_ARMS・ABLATION_ARMS のキー、または all_cpu（LSTM・VAE・GAN・GRU をまとめて）・
+        --model M      ARMS・CANDIDATE_ARMS・ABLATION_ARMS・RETIRED_ARMS のキー、または all_cpu（LSTM・VAE・GAN・GRU をまとめて）・
                        candidates（CANDIDATE_ARMS をまとめて。各 Arm の stages だけ作る）・
                        ablation（ABLATION_ARMS をまとめて、第二段階のアブレーション）
         --stage S      pre（Pre-trained）/ fine（Fine-tuned）/ both
@@ -89,22 +89,27 @@ class Arm:
     stages: tuple[str, ...] = ("pre", "fine")
 
 
-# 比べる 4 モデル（2026-11-01 時点の共通 Stage 2 の採用版）。GAN は最終 epoch から始めたもの、
-# DDPM（幅 32）は学習率 1e-4 のもの（Stage2_common_results.md §8）
+# 比べる 4 モデル（共通 Stage 2 の採用版）。eval_overview・group_eval はこの辞書のキーの順に手法を並べる。
+# GAN は 2026-12-18 のユーザー決定で、Stage 1 をほかの手法と同じ AdamW で回し直したもの（最終 epoch から、
+# GAN_adamw_results.md）。DDPM（幅 32）は学習率 1e-4 のもの（Stage2_common_results.md §8）
 ARMS: dict[str, Arm] = {
     "lstm": Arm(sc.Stage2Settings(), "cpu"),
     "vae_minimal": Arm(sc.Stage2Settings(), "cpu"),
-    "gan_minimal_final": Arm(sc.Stage2Settings(), "cpu"),
+    "gan_minimal_adamw_final": Arm(sc.Stage2Settings(), "cpu"),
     "ddpm_minimal": Arm(sc.Stage2Settings(lr=1e-4), "cuda"),
     # 補足（2026-12-04 のユーザー決定）：LSTM と同じ条件の GRU。比較モデルではなく、LSTM の結果が
     # セル特有でないことの確認に使う。Stage 2 は 2026-11-04 に回したもの（LSTM と同じ設定）
     "gru_minimal": Arm(sc.Stage2Settings(), "cpu"),
-    # 2026-12-18 のユーザー決定：GAN の Stage 1 をほかの手法と同じ AdamW で回し直したもの（最終 epoch から）。
-    # adamw_wgangp は adamw が崩れたときの代わり（学習率と β だけ WGAN-GP の値）。Stage 2 は共通の既定（λ 0.01・ω 1）
-    "gan_minimal_adamw_final": Arm(sc.Stage2Settings(), "cpu"),
+}
+CPU_MODELS: tuple[str, ...] = ("lstm", "vae_minimal", "gan_minimal_adamw_final", "gru_minimal")
+
+# 一覧に並べないが、プールを作り直せるように残す Arm。gan_minimal_final は AdamW で回し直す前の GAN
+# （Stage 1 は Adam・lr 1e-4・β (0, 0.9)、種 42 だけ）、gan_minimal_adamw_wgangp_final は AdamW が崩れたときの代わり
+# （学習率と β だけ WGAN-GP の値。崩れなかったので回していない）
+RETIRED_ARMS: dict[str, Arm] = {
+    "gan_minimal_final": Arm(sc.Stage2Settings(), "cpu"),
     "gan_minimal_adamw_wgangp_final": Arm(sc.Stage2Settings(), "cpu"),
 }
-CPU_MODELS: tuple[str, ...] = ("lstm", "vae_minimal", "gan_minimal_final", "gru_minimal")
 
 # 候補モデル P01〜P08 の比較（2026-12-06 のユーザー決定：LSTM・GRU・SA と並べて eval_overview と同じ評価をする）。
 # 種 42。比べる相手の LSTM・GRU は ARMS のもの。P04 は Stage 2 が未決なので、決まったら足す
@@ -150,10 +155,10 @@ ABLATION_ARMS: dict[str, Arm] = {
 
 
 def arm_of(name: str) -> Arm:
-    """ARMS か CANDIDATE_ARMS の Arm
+    """ARMS・CANDIDATE_ARMS・ABLATION_ARMS・RETIRED_ARMS のどれかの Arm
 
     Raises:
-        KeyError: どちらにも無いとき
+        KeyError: どれにも無いとき
     """
     if name in ARMS:
         return ARMS[name]
@@ -161,6 +166,8 @@ def arm_of(name: str) -> Arm:
         return CANDIDATE_ARMS[name]
     if name in ABLATION_ARMS:
         return ABLATION_ARMS[name]
+    if name in RETIRED_ARMS:
+        return RETIRED_ARMS[name]
     raise KeyError(f"Arm が無い: {name}")
 
 
@@ -353,7 +360,7 @@ def make_pool(name: str, stage: str, seed: int, device: str, overwrite: bool = F
 def build_parser() -> argparse.ArgumentParser:
     """CLI の引数の定義"""
     ap = argparse.ArgumentParser(description="共通 Stage 2 の評価のプール（個票）を作り直して保存する")
-    ap.add_argument("--model", choices=(*ARMS, *CANDIDATE_ARMS, *ABLATION_ARMS, "all_cpu", "candidates", "ablation"),
+    ap.add_argument("--model", choices=(*ARMS, *CANDIDATE_ARMS, *ABLATION_ARMS, *RETIRED_ARMS, "all_cpu", "candidates", "ablation"),
                     required=True)
     ap.add_argument("--stage", choices=(*STAGES, "both"), default="both")
     ap.add_argument("--seed", type=int, default=sc.SEED)

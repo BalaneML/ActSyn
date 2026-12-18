@@ -69,7 +69,7 @@ mp = ge.mp
 
 # 参照パレットの 1〜6（dataviz の validate_palette.js で 6 色の並びを検証済み）。色はモデルに付ける
 # （Pre/Fine で同じ色）。6 の緑は G3 の項「性」と同じ色だが、G3 の図にはモデルの色を使わないので重ならない
-MODEL_COLORS: dict[str, str] = {"lstm": "#257de0", "vae_minimal": "#f47230", "gan_minimal_final": "#00b894",
+MODEL_COLORS: dict[str, str] = {"lstm": "#257de0", "vae_minimal": "#f47230", "gan_minimal_adamw_final": "#00b894",
                                 "ddpm_minimal": "#f2a600", "sa": "#ee7fac", "gru_minimal": "#008a17"}
 INK = "#666666"          # 目盛り・補助線の文字
 ATUS_COLOR = "#999999"   # ATUS（目盛り）の破線
