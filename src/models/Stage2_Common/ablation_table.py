@@ -2,10 +2,11 @@
 ablation_table.py
 =================
 第二段階のアブレーション（docs/Stage2_ablation_plan.md、2026-12-18）の表を、保存済みの出力から作る。
-論文の表 tab:ablation と同じ 4 列を、条件ごとに種 42〜46 の最小〜最大で出す。新しい学習・採点はしない。
+論文の表 tab:ablation と同じ 4 列（TABLE_METRICS）と、1 日の活動のつながりの残りの 3 尺度（SEQ_METRICS、
+表 tab:main の列と同じ定義）を、条件ごとに種 42〜46 の最小〜最大で出す。新しい学習・採点はしない。
 
 読むもの（{stem} = Row.head + Row.variant + _seed{種}_all）:
-    data/processed/aggregates/{stem}.csv     採点（rate_mae・exact_mae・switch_mean）
+    data/processed/aggregates/{stem}.csv     採点（rate_mae・exact_mae・sequence の 4 尺度）
     outputs/generated/{stem}_rates.npz        評価のプールの時刻別行動者率 (28, 12, 96)（Rare / floor）
     sc.st.load_stula_targets()                A*・教師の分散 V (28, 12, 96)
 
@@ -15,6 +16,9 @@ ablation_table.py
 | Rare / floor | rates.npz と A* から floor_ratios の floor_rare（p08_page_data と同じ式） |
 | Daily part. MAE (pt) | 採点 CSV の daily_participation / exact_mae / all |
 | Switches | 採点 CSV の sequence / switch_mean / all |
+| 1-slot ratio | 採点 CSV の sequence / single_slot_ratio / all（1 スロットで終わる割合） |
+| Next-activity JSD | 採点 CSV の sequence / bigram_jsd / all（つぎの活動の JSD） |
+| Wrap mismatch | 採点 CSV の sequence / wrap_closure_rate / all（始めと終わりの不一致） |
 
 ★eval_overview（と、それを読む p08_page_data）は import しない。書いた時点（2026-12-18）では、
   make_eval_pools.ARMS にラベルの無い Arm（gan_minimal_adamw_*）があり、eval_overview が import の時点で止まったため。
@@ -26,7 +30,7 @@ ablation_table.py
 ```mermaid
 flowchart TD
     ROWS["ROWS × SEEDS<br/>stem = row.head + row.variant + _seed{s}_all"] --> CSV["load_scores(csv_path)<br/>mask_name = all の行"]
-    CSV --> LK["lookup(scores, statistic, metric, eval_kind)<br/>rate_mae・exact_mae・switch_mean"]
+    CSV --> LK["lookup(scores, statistic, metric, eval_kind)<br/>rate_mae・exact_mae・sequence の 4 尺度"]
     ROWS --> NPZ["np.load(rates_path)['rates']<br/>rates (28, 12, 96)"]
     TGT["sc.st.load_stula_targets()<br/>a_star・var_t (28, 12, 96)"] --> FC["floor_cells(tgt)<br/>floor_cell (28, 12, 96)"]
     NPZ --> FR["floor_rare(rates, a_star, floor_cell)"]
@@ -34,7 +38,7 @@ flowchart TD
     LK --> SV["seed_values(row, seed, tgt, floor_cell)"]
     FR --> SV
     SV --> SUM["summarize_row(row, tgt, floor_cell)<br/>種の最小・最大（欠けた種は数える）"]
-    SUM --> OUT["format_table(results)<br/>Markdown の表"]
+    SUM --> OUT["format_table(results, TABLE_METRICS)・format_table(results, SEQ_METRICS)<br/>Markdown の表 2 つ"]
 ```
 
 使い方:
@@ -79,7 +83,8 @@ class Row:
         label: 表に出す名前（論文の表 tab:ablation の書き方）
         change: 提案手法から変えた要素
         head: 保存名の頭（モデルと Stage 1 の印まで）
-        variant: 保存名の変種（stage2_common.Stage2Settings.variant_tag の出力）
+        variant: 保存名の変種（stage2_common.Stage2Settings.variant_tag の出力。Pre-trained は ""）
+        run: 保存名の末尾（Fine-tuned は "all"、Pre-trained は "zeroshot"）
     """
 
     key: str
@@ -87,6 +92,7 @@ class Row:
     change: str
     head: str
     variant: str
+    run: str = "all"
 
 
 ROWS: tuple[Row, ...] = (
@@ -102,14 +108,21 @@ ROWS: tuple[Row, ...] = (
     Row("ref_omega1", "ω = 1 (old)", "ω と集計量の 2 つ", HEAD_ATTN, "_lam0.01_gnb0.3_cpu"),
     Row("ref_lam0", "λ = 0 (old)", "λ・ω・集計量の 3 つ", HEAD_ATTN, "_lam0_cpu"),
 )
-METRICS: tuple[str, ...] = ("mae_pt", "rare_floor", "daily_mae_pt", "switches")
+TABLE_METRICS: tuple[str, ...] = ("mae_pt", "rare_floor", "daily_mae_pt", "switches")   # 表 tab:ablation の 4 列
+SEQ_METRICS: tuple[str, ...] = ("single_slot", "bigram_jsd", "wrap_mismatch")         # 1 日のつながりの残り 3 尺度
+METRICS: tuple[str, ...] = TABLE_METRICS + SEQ_METRICS
 METRIC_LABELS: dict[str, str] = {"mae_pt": "MAE (pt)", "rare_floor": "Rare / floor",
-                                 "daily_mae_pt": "Daily part. MAE (pt)", "switches": "Switches"}
+                                 "daily_mae_pt": "Daily part. MAE (pt)", "switches": "Switches",
+                                 "single_slot": "1-slot ratio", "bigram_jsd": "Next-activity JSD",
+                                 "wrap_mismatch": "Wrap mismatch"}
+# 表に出す小数の桁（論文の表 tab:main・tab:ablation と同じ）
+METRIC_DIGITS: dict[str, int] = {"mae_pt": 2, "rare_floor": 2, "daily_mae_pt": 2, "switches": 2,
+                                 "single_slot": 3, "bigram_jsd": 4, "wrap_mismatch": 3}
 
 
 def stem_of(row: Row, seed: int) -> str:
     """保存名（拡張子なし）。例: stage2_common_attn_lstm_additive_h64_wd0.01_lam0_cpu_seed42_all"""
-    return f"{row.head}{row.variant}_seed{seed}_all"
+    return f"{row.head}{row.variant}_seed{seed}_{row.run}"
 
 
 def load_scores(path: Path) -> pd.DataFrame:
@@ -199,6 +212,9 @@ def seed_values(row: Row, seed: int, tgt: dict[str, Any], floor_cell: FloatArr) 
         "rare_floor": floor_rare(rates, a_star, floor_cell),
         "daily_mae_pt": 100.0 * lookup(scores, "daily_participation", "exact_mae", "all"),
         "switches": lookup(scores, "sequence", "switch_mean", "all"),
+        "single_slot": lookup(scores, "sequence", "single_slot_ratio", "all"),
+        "bigram_jsd": lookup(scores, "sequence", "bigram_jsd", "all"),
+        "wrap_mismatch": lookup(scores, "sequence", "wrap_closure_rate", "all"),
     }
 
 
@@ -227,36 +243,47 @@ def summarize_row(row: Row, tgt: dict[str, Any], floor_cell: FloatArr) -> dict[s
     return out
 
 
-def format_range(stat: dict[str, Any] | None) -> str:
-    """最小〜最大の文字列（小数 2 桁、論文の表 tab:ablation と同じ）
+def format_range(stat: dict[str, Any] | None, digits: int) -> str:
+    """最小〜最大の文字列
 
     Args:
         stat: summarize_row の 1 列（{"min", "max", "seeds"}）。値が無ければ None
+        digits: 小数の桁（METRIC_DIGITS の値）
 
     Returns:
         例 "0.88–0.99"。stat が None なら "未実施"
     """
     if stat is None:
         return "未実施"
-    return f"{stat['min']:.2f}–{stat['max']:.2f}"
+    return f"{stat['min']:.{digits}f}–{stat['max']:.{digits}f}"
 
 
-def format_table(results: dict[str, dict[str, Any]]) -> str:
-    """Markdown の表（行は ROWS の順）"""
-    header = ["条件", "表の名前", "変えた要素", *[METRIC_LABELS[m] for m in METRICS], "種の数"]
+def format_table(results: dict[str, dict[str, Any]], metrics: tuple[str, ...],
+                 rows: tuple[Row, ...] = ROWS) -> str:
+    """Markdown の表（行は rows の順）
+
+    Args:
+        results: summarize_row の出力を Row.key で引く辞書
+        metrics: 列に出す指標（TABLE_METRICS か SEQ_METRICS）
+        rows: 表の行, default=ROWS
+
+    Returns:
+        Markdown の表の文字列
+    """
+    header = ["条件", "表の名前", "変えた要素", *[METRIC_LABELS[m] for m in metrics], "種の数"]
     lines = ["| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * len(header)) + " |"]
-    for row in ROWS:
+    for row in rows:
         res = results[row.key]
-        cells = [row.key, row.label, row.change, *[format_range(res[m]) for m in METRICS],
+        cells = [row.key, row.label, row.change, *[format_range(res[m], METRIC_DIGITS[m]) for m in metrics],
                  str(res["n_seeds"])]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
-def to_frame(results: dict[str, dict[str, Any]]) -> pd.DataFrame:
-    """種ごとの値の縦持ちの表（key・seed_index・metric・value）"""
+def to_frame(results: dict[str, dict[str, Any]], rows: tuple[Row, ...] = ROWS) -> pd.DataFrame:
+    """種ごとの値の縦持ちの表（key・seed_index・metric・value、行は rows の順）"""
     records: list[dict[str, Any]] = []
-    for row in ROWS:
+    for row in rows:
         for m in METRICS:
             stat = results[row.key][m]
             if stat is None:
@@ -275,7 +302,10 @@ def main() -> None:
     tgt = sc.st.load_stula_targets()
     floor_cell = floor_cells(tgt)
     results = {row.key: summarize_row(row, tgt, floor_cell) for row in ROWS}
-    print(format_table(results))
+    print("表 tab:ablation の 4 列")
+    print(format_table(results, TABLE_METRICS))
+    print("\n1 日の活動のつながりの残り 3 尺度（表 tab:main と同じ定義）")
+    print(format_table(results, SEQ_METRICS))
     for row in ROWS:
         if results[row.key]["missing"]:
             print(f"[欠け] {row.key}: 種 {results[row.key]['missing']}（{stem_of(row, results[row.key]['missing'][0])} ほか）")

@@ -14,6 +14,8 @@ AdamW で学習した Stage 1（2026-12-18、gg.OPTIMS）は最終 epoch だけ�
 
     sample_relaxed   = gg.generate_hard（z ~ N(0, I) → スロットごとに straight-through Gumbel。z も Gumbel 雑音も
                        渡された generator から引く）を (B, 12, 96) に並べ替えたもの
+    sample_relaxed_probs = sample_relaxed と同じ標本と、予測確率 softmax(G(z, c))（agg_rate = prob、式 9 用）。
+                       スロットは z が決まれば独立なので、z の下で E[y | z] = softmax(logits) が厳密に成り立つ
     rehearsal_loss   = gg.generator_loss（−mean D(G(z, c))。Stage 1 の生成器の損失。z と雑音は CPU の大域の乱数）
     auxiliary_step   = gg.critic_step を N_CRITIC = 5 回（Stage 2 の間も critic を ATUS で学習し続ける。
                        実データはリハーサルと同じ並びから取る）
@@ -27,6 +29,7 @@ flowchart LR
     LC --> GA["GANAdapter(gen, critic, critic_optimizer, variant, seed, optim)"]
     GA -- "auxiliary_step(next_batch)" --> CS["gg.critic_step × N_CRITIC<br/>（grad_clip = gg.OPTIMS[optim].grad_clip）"]
     GA -- "sample_relaxed(cond_idx, generator, tau)" --> GH["gg.generate_hard(gen, cond_idx, generator, tau)<br/>(B, 96, 12) → (B, 12, 96)"]
+    GA -- "sample_relaxed_probs(cond_idx, generator, tau)" --> GP["z → gen(z, cond_idx) = logits<br/>s2c.straight_through_gumbel → y<br/>torch.softmax(logits) → probs"]
     GA -- "rehearsal_loss(cond_idx, sched, weight)" --> GL["gg.generator_loss(gen, critic, cond_idx)"]
 ```
 """
@@ -114,6 +117,21 @@ class GANAdapter(s2c.Stage2Adapter):
     def sample_relaxed(self, cond_idx: torch.Tensor, generator: torch.Generator, tau: float) -> torch.Tensor:
         """z ~ N(0, I) から 96 スロットを独立に引く。前向きは硬い one-hot, (B, 12, 96)"""
         return gg.generate_hard(self.model, cond_idx, generator, tau).permute(0, 2, 1).contiguous()
+
+    def sample_relaxed_probs(self, cond_idx: torch.Tensor, generator: torch.Generator,
+                             tau: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """sample_relaxed と同じ標本と、その z の下の予測確率 softmax(G(z, c))（agg_rate = prob 用）
+
+        Note:
+            乱数の消費は gg.generate_hard と同じ（z → Gumbel 雑音の順に generator から引く）
+
+        Returns:
+            (y (B, 12, 96), probs (B, 12, 96))。probs の勾配は logits を通る
+        """
+        z = torch.randn((cond_idx.size(0), self.model.z_dim), generator=generator).to(cond_idx.device)
+        logits = self.model(z, cond_idx)                                           # (B, 96, 12)
+        y, _ = s2c.straight_through_gumbel(logits, generator, tau)                # (B, 96, 12)
+        return y.permute(0, 2, 1).contiguous(), torch.softmax(logits, dim=-1).permute(0, 2, 1).contiguous()
 
     def rehearsal_loss(self, cond_idx: torch.Tensor, sched: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """生成器の損失 −mean D(G(z, c))（Stage 1 と同じ。sched・weight は使わない）"""

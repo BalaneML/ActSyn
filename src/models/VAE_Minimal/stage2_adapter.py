@@ -5,6 +5,8 @@ VAE_Minimal を共通の Stage 2（Stage2_Common/stage2_common.py）で動かす
 
     sample_relaxed   = z ~ N(0, I) → decode → スロットごとに straight-through Gumbel（s2c.straight_through_gumbel）
                        ★z も Gumbel 雑音も、渡された generator から引く（再開のときに同じ標本を引き直すため）
+    sample_relaxed_probs = sample_relaxed と同じ標本と、予測確率 softmax(logits)（agg_rate = prob、式 9 用）。
+                       スロットは z が決まれば独立なので、z の下で E[y | z] = softmax(logits) が厳密に成り立つ
     rehearsal_loss   = vm.elbo（1 人あたりの負の ELBO、重みなし。Stage 1 と同じ損失。正規化しない）
     val_loss         = vm.val_loss（雑音の乱数を固定した決定的な値。Stage 1 の早期終了と同じ定義）
     group_pool       = vm.group_pool（評価のプール。z ~ N(0, I)、スロットごとに温度 1 で引く）
@@ -19,6 +21,8 @@ flowchart LR
     LM --> VA["VAEAdapter(model, seed)"]
     VA -- "sample_relaxed(cond_idx, generator, tau)" --> PL["vm.prior_logits(model, cond_idx, generator)<br/>logits (B, 96, 12)"]
     PL --> ST["s2c.straight_through_gumbel(logits, generator, tau)<br/>y (B, 96, 12) → permute → (B, 12, 96)"]
+    VA -- "sample_relaxed_probs(cond_idx, generator, tau)" --> PL
+    PL --> PR["torch.softmax(logits, dim=-1)<br/>probs (B, 96, 12) → permute → (B, 12, 96)"]
     VA -- "rehearsal_loss(cond_idx, sched, weight)" --> EL["vm.elbo(model, cond_idx, sched)"]
     VA -- "group_pool(n_per_group, seed)" --> GP["vm.group_pool(model, n_per_group, seed)"]
 ```
@@ -86,6 +90,20 @@ class VAEAdapter(s2c.Stage2Adapter):
         logits = vm.prior_logits(self.model, cond_idx, generator)                # (B, 96, 12)
         y, _ = s2c.straight_through_gumbel(logits, generator, tau)               # (B, 96, 12)
         return y.permute(0, 2, 1).contiguous()
+
+    def sample_relaxed_probs(self, cond_idx: torch.Tensor, generator: torch.Generator,
+                             tau: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """sample_relaxed と同じ標本と、その z の下の予測確率 softmax(logits)（agg_rate = prob 用）
+
+        Note:
+            乱数の消費は sample_relaxed と同じ（z → Gumbel 雑音の順に generator から引く）
+
+        Returns:
+            (y (B, 12, 96), probs (B, 12, 96))。probs の勾配は logits を通る
+        """
+        logits = vm.prior_logits(self.model, cond_idx, generator)                # (B, 96, 12)
+        y, _ = s2c.straight_through_gumbel(logits, generator, tau)               # (B, 96, 12)
+        return y.permute(0, 2, 1).contiguous(), torch.softmax(logits, dim=-1).permute(0, 2, 1).contiguous()
 
     def rehearsal_loss(self, cond_idx: torch.Tensor, sched: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """1 人あたりの負の ELBO（重みなし。weight は使わない）"""
