@@ -8,6 +8,8 @@ GAN_Minimal（model.py・stage2_adapter.py）の単体テスト
     e. ckpt: 生成器・critic・critic の optimizer が保存して読み戻せる
     f. 共通の Stage 2 で回せて（critic も auxiliary_step で学習を続ける）、途中の ckpt からの再開が止めずに回した結果と
        ビット単位で一致する（critic の重みと optimizer も一致）
+    g. AdamW（2026-12-18）: weight decay は行列の形のパラメータだけ、勾配の上限 1.0 が critic_step に効く、
+       保存名が 2026-10-29 の ckpt と衝突しない、ckpt に optimizer が記録され adapter が同じ設定で critic の optimizer を作る
 
     .venv/bin/python src/models/GAN_Minimal/test_model.py
 """
@@ -153,6 +155,61 @@ def test_common_loop_resume() -> None:
     print("f. 共通の Stage 2 で回せる（critic も学習）・再開がビット単位で一致: OK")
 
 
+def test_adamw() -> None:
+    """g. AdamW の設定・勾配の上限・保存名・ckpt と adapter の往復"""
+    gen, critic = _nets()
+    # weight decay は 2 次元以上のパラメータだけ。学習率・β はほかの手法と同じ
+    opt_d = gg.make_optimizer(critic, "adamw")
+    assert isinstance(opt_d, torch.optim.AdamW)
+    decay, no_decay = opt_d.param_groups
+    assert decay["weight_decay"] == 0.01 and no_decay["weight_decay"] == 0.0
+    assert all(p.ndim >= 2 for p in decay["params"]) and all(p.ndim < 2 for p in no_decay["params"])
+    assert len(decay["params"]) + len(no_decay["params"]) == len(list(critic.parameters()))
+    assert decay["lr"] == 1e-3 and decay["betas"] == (0.9, 0.999)
+    fallback = gg.make_optimizer(critic, "adamw_wgangp").param_groups[0]
+    assert fallback["lr"] == 1e-4 and fallback["betas"] == (0.0, 0.9) and fallback["weight_decay"] == 0.01
+    # 既定は 2026-10-29 の Adam のまま（RCGAN が parameters() の反復子で呼ぶ形も通る）
+    assert isinstance(gg.make_optimizer(critic.parameters()), torch.optim.Adam)
+    try:
+        gg.make_optimizer(critic.parameters(), "adamw")
+        raise AssertionError("AdamW に反復子を渡したら TypeError のはず")
+    except TypeError:
+        pass
+    # 勾配の上限: 大きな学習率でも、1 回の更新で動く量は clip しないときより小さい
+    cond, sched = _cond(8), torch.randint(0, sm.NUM_ACT, (8, sm.NUM_SLOTS))
+    moved: dict[str, float] = {}
+    for clip in (None, 1e-6):
+        torch.manual_seed(3)
+        g2, c2 = _nets(1)
+        before = [p.detach().clone() for p in c2.parameters()]
+        opt = torch.optim.SGD(c2.parameters(), lr=1.0)
+        torch.manual_seed(5)
+        gg.critic_step(g2, c2, opt, cond, sched, clip)
+        moved[str(clip)] = sum((p - b).pow(2).sum().item() for p, b in zip(c2.parameters(), before)) ** 0.5
+    assert moved["1e-06"] <= 1e-6 * 1.05 < moved["None"], moved     # float32 の差分の丸めを 5% まで許す
+    # 保存名: Adam は 2026-10-29 の名前のまま、AdamW は別の名前
+    assert gg.ckpt_path(42, "final").name == "gan_minimal_z16_h222_final.pt"
+    assert gg.ckpt_path(42, "final", "adamw").name == "gan_minimal_z16_h222_adamw_final.pt"
+    assert gg.ckpt_path(43, "final", "adamw_wgangp").name == "gan_minimal_z16_h222_adamw_wgangp_final_s43.pt"
+    # ckpt に optimizer が記録され、adapter が同じ設定で critic の optimizer を作り直す
+    gg.critic_step(gen, critic, opt_d, cond, sched, 1.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "g.pt"
+        gg.save_ckpt(gg.snapshot(gen, critic, opt_d), path, 42, optim="adamw")
+        assert gg.ckpt_optim(path) == "adamw"
+        gen2, critic2, opt_state = gg.load_ckpt(path)
+    adapter = ga.GANAdapter(gen2, critic2, opt_state, "final", 42, "adamw")
+    assert adapter.name == "gan_minimal_adamw_final" and adapter.stage1_tag() == "_z16_h222"
+    assert isinstance(adapter.opt_d, torch.optim.AdamW)
+    assert adapter.config()["stage1_ckpt"] == "gan_minimal_z16_h222_adamw_final.pt"
+    sa, sb = opt_d.state_dict()["state"], adapter.opt_d.state_dict()["state"]
+    assert all(torch.equal(sa[i]["exp_avg"], sb[i]["exp_avg"]) for i in sa)
+    assert set(ga.NAMES) >= {"gan_minimal_final", "gan_minimal_valbest", "gan_minimal_adamw_final",
+                             "gan_minimal_adamw_wgangp_final"}
+    assert set(ga.NAMES) <= set(s2c.MODEL_ADAPTERS)
+    print("g. AdamW の設定・勾配の上限・保存名・ckpt と adapter の往復: OK")
+
+
 if __name__ == "__main__":
     test_size()
     test_generate_hard()
@@ -160,4 +217,5 @@ if __name__ == "__main__":
     test_val_deterministic()
     test_ckpt_roundtrip()
     test_common_loop_resume()
+    test_adamw()
     print("all OK")

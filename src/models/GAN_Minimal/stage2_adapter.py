@@ -6,6 +6,11 @@ GAN_Minimal（WGAN-GP）を共通の Stage 2（Stage2_Common/stage2_common.py）
 Stage 1 の 2 つの ckpt（最終 epoch と val 最良）を、別のモデル名として登録する:
     gan_minimal_final    → gan_minimal_z16_h222_final.pt から始める
     gan_minimal_valbest  → gan_minimal_z16_h222_valbest.pt から始める
+AdamW で学習した Stage 1（2026-12-18、gg.OPTIMS）は最終 epoch だけを登録する:
+    gan_minimal_adamw_final         → gan_minimal_z16_h222_adamw_final.pt から始める
+    gan_minimal_adamw_wgangp_final  → gan_minimal_z16_h222_adamw_wgangp_final.pt から始める（adamw が崩れたときの代わり）
+    critic の optimizer は Stage 1 と同じ設定（AdamW・勾配の上限 1.0）で作り直し、Stage 1 の状態から続ける。
+    生成器の optimizer は共通の Stage 2 のもの（AdamW・lr 1e-3・wd 0・上限 1.0）で、どの登録名でも同じ
 
     sample_relaxed   = gg.generate_hard（z ~ N(0, I) → スロットごとに straight-through Gumbel。z も Gumbel 雑音も
                        渡された generator から引く）を (B, 12, 96) に並べ替えたもの
@@ -18,9 +23,9 @@ Stage 1 の 2 つの ckpt（最終 epoch と val 最良）を、別のモデル�
 
 ```mermaid
 flowchart LR
-    B["build(name, seed, device)"] --> LC["gg.load_ckpt(gg.ckpt_path(seed, variant), device)<br/>gen, critic, critic_optimizer"]
-    LC --> GA["GANAdapter(gen, critic, critic_optimizer, variant, seed)"]
-    GA -- "auxiliary_step(next_batch)" --> CS["gg.critic_step × N_CRITIC"]
+    B["build(name, seed, device)<br/>optim, variant = NAMES[name]"] --> LC["gg.load_ckpt(gg.ckpt_path(seed, variant, optim), device)<br/>gen, critic, critic_optimizer"]
+    LC --> GA["GANAdapter(gen, critic, critic_optimizer, variant, seed, optim)"]
+    GA -- "auxiliary_step(next_batch)" --> CS["gg.critic_step × N_CRITIC<br/>（grad_clip = gg.OPTIMS[optim].grad_clip）"]
     GA -- "sample_relaxed(cond_idx, generator, tau)" --> GH["gg.generate_hard(gen, cond_idx, generator, tau)<br/>(B, 96, 12) → (B, 12, 96)"]
     GA -- "rehearsal_loss(cond_idx, sched, weight)" --> GL["gg.generator_loss(gen, critic, cond_idx)"]
 ```
@@ -60,22 +65,29 @@ gg: Any = _load("gan_minimal_model", HERE / "model.py")
 IntArr = npt.NDArray[np.int64]
 Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 NAME_HEAD = "gan_minimal"
-NAMES: tuple[str, ...] = tuple(f"{NAME_HEAD}_{v}" for v in gg.VARIANTS)      # gan_minimal_final / gan_minimal_valbest
+# 登録名 → (Stage 1 の optimizer（gg.OPTIMS のキー）, ckpt の種類)
+NAMES: dict[str, tuple[str, str]] = {
+    **{f"{NAME_HEAD}_{v}": ("adam_wgangp", v) for v in gg.VARIANTS},          # gan_minimal_final / gan_minimal_valbest
+    f"{NAME_HEAD}_adamw_final": ("adamw", "final"),                            # 2026-12-18
+    f"{NAME_HEAD}_adamw_wgangp_final": ("adamw_wgangp", "final"),              # 2026-12-18（adamw が崩れたときの代わり）
+}
 
 
 class GANAdapter(s2c.Stage2Adapter):
     """GAN_Minimal の Stage2Adapter。更新するのは生成器だけで、critic は auxiliary_step で自分の optimizer が更新する
 
     Attributes:
-        name: gan_minimal_final / gan_minimal_valbest
+        name: NAMES のキー（gan_minimal_final / gan_minimal_valbest / gan_minimal_adamw_final など）
         model: 生成器 gg.GANGenerator
         critic: gg.Critic
-        opt_d: critic の Adam（Stage 1 の状態から続ける）
+        opt_d: critic の optimizer（Stage 1 と同じ設定で作り、Stage 1 の状態から続ける）
         seed: Pre-trained の種
         variant: final / valbest
+        optim: Stage 1 の optimizer（gg.OPTIMS のキー）
     """
 
-    def __init__(self, gen: Any, critic: Any, critic_optimizer: dict[str, Any], variant: str, seed: int) -> None:
+    def __init__(self, gen: Any, critic: Any, critic_optimizer: dict[str, Any], variant: str, seed: int,
+                 optim: str = gg.DEFAULT_OPTIM) -> None:
         """
         Args:
             gen: Pre-trained の生成器
@@ -83,18 +95,21 @@ class GANAdapter(s2c.Stage2Adapter):
             critic_optimizer: Stage 1 の critic の optimizer の state_dict
             variant: final / valbest
             seed: Pre-trained の種
+            optim: Stage 1 の optimizer（gg.OPTIMS のキー）, default=gg.DEFAULT_OPTIM="adam_wgangp"
         """
-        self.name = f"{NAME_HEAD}_{variant}"
+        optim_tag = "" if optim == gg.DEFAULT_OPTIM else f"_{optim}"
+        self.name = f"{NAME_HEAD}{optim_tag}_{variant}"
         self.model = gen
         self.critic = critic
-        self.opt_d = gg.make_optimizer(critic.parameters())
+        self.optim = optim
+        self.opt_d = gg.make_optimizer(critic, optim)
         self.opt_d.load_state_dict(critic_optimizer)
         self.variant = variant
         self.seed = seed
 
     def stage1_tag(self) -> str:
-        """Pre-trained の構成の印（_z16_h222）。どちらの ckpt から始めたかは name に入っている"""
-        return gg.stage1_tag()
+        """Pre-trained の構成の印（_z16_h222）。optimizer とどちらの ckpt から始めたかは name に入っている"""
+        return gg.stage1_tag(gg.DEFAULT_OPTIM)
 
     def sample_relaxed(self, cond_idx: torch.Tensor, generator: torch.Generator, tau: float) -> torch.Tensor:
         """z ~ N(0, I) から 96 スロットを独立に引く。前向きは硬い one-hot, (B, 12, 96)"""
@@ -116,7 +131,8 @@ class GANAdapter(s2c.Stage2Adapter):
         log: dict[str, float] = {}
         for _ in range(gg.N_CRITIC):
             cond_idx, sched, _ = next_batch()
-            log = gg.critic_step(self.model, self.critic, self.opt_d, cond_idx.to(dev), sched.to(dev))
+            log = gg.critic_step(self.model, self.critic, self.opt_d, cond_idx.to(dev), sched.to(dev),
+                                 gg.OPTIMS[self.optim].grad_clip)
         return {f"critic_{k}": v for k, v in log.items()}
 
     def extra_state_dict(self) -> dict[str, Any]:
@@ -137,8 +153,9 @@ class GANAdapter(s2c.Stage2Adapter):
         return gg.group_pool(self.model, n_per_group, seed)
 
     def config(self) -> dict[str, Any]:
-        """ckpt の config に書く情報（Pre-trained の ckpt の名前と critic の更新回数）"""
-        return {"stage1_ckpt": gg.ckpt_path(self.seed, self.variant).name, "n_critic": gg.N_CRITIC}
+        """ckpt の config に書く情報（Pre-trained の ckpt の名前・critic の更新回数・Stage 1 の optimizer）"""
+        return {"stage1_ckpt": gg.ckpt_path(self.seed, self.variant, self.optim).name, "n_critic": gg.N_CRITIC,
+                "stage1_optim": self.optim}
 
 
 def build(name: str, seed: int, device: str) -> GANAdapter:
@@ -149,10 +166,14 @@ def build(name: str, seed: int, device: str) -> GANAdapter:
         FileNotFoundError: Pre-trained の ckpt が無いとき
     """
     if name not in NAMES:
-        raise ValueError(f"name は {NAMES} のどれか: {name}")
-    variant = name.removeprefix(f"{NAME_HEAD}_")
-    path = gg.ckpt_path(seed, variant)
+        raise ValueError(f"name は {tuple(NAMES)} のどれか: {name}")
+    optim, variant = NAMES[name]
+    path = gg.ckpt_path(seed, variant, optim)
     if not path.exists():
-        raise FileNotFoundError(f"{path} が無い。先に src/models/GAN_Minimal/model.py --seed {seed} で Stage 1 を学習する")
+        raise FileNotFoundError(f"{path} が無い。先に src/models/GAN_Minimal/model.py --seed {seed} --optim {optim} "
+                                "で Stage 1 を学習する")
+    saved_optim = gg.ckpt_optim(path)
+    if saved_optim != optim:
+        raise ValueError(f"{path} は {saved_optim} で学習した ckpt（{name} は {optim} を期待）")
     gen, critic, critic_optimizer = gg.load_ckpt(path, device)
-    return GANAdapter(gen, critic, critic_optimizer, variant, seed)
+    return GANAdapter(gen, critic, critic_optimizer, variant, seed, optim)

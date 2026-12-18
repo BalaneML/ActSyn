@@ -9,6 +9,12 @@ GAN_Minimal: 単純な MLP の条件付き WGAN-GP。共通の 2 段階学習の
 決定事項（2026-10-29）:
     - 損失は WGAN-GP（Gulrajani et al. 2017）。critic 5 回に生成器 1 回、勾配ペナルティの重み 10
     - 最適化は WGAN-GP の標準: Adam、学習率 1e-4、β = (0, 0.9)（生成器・critic とも）。勾配のノルムの上限は掛けない
+      （OPTIMS["adam_wgangp"]。--optim の既定）
+    追加（2026-12-18）: 論文の「第一段階は全手法 AdamW」に合わせて、optimizer を --optim で選べるようにした
+    - adamw         : ほかの手法と同じ。AdamW、学習率 1e-3、β = (0.9, 0.999)、weight decay 0.01（行列の形のパラメータ
+                      だけ。lm.param_groups）、勾配の L2 ノルムの上限 1.0。生成器・critic とも
+    - adamw_wgangp  : adamw が崩れたときの代わり。学習率と β だけ WGAN-GP の値（1e-4、(0, 0.9)）に戻す
+    設定書: src/models/GAN_Minimal/docs/GAN_adamw_setup.md
     - 1,000 epoch で固定。最終 epoch と val 最良（critic による Wasserstein 推定が最小）の 2 つの ckpt を残す
     - 大きさ: 生成器を LSTM（42,196）に合わせる（VAE のデコーダと同じ 42,170）。critic は数えない
     - 条件は COND_SPEC、時刻は学習型の埋め込み Embedding(96, ·)。critic も自分の条件の埋め込みを持つ
@@ -16,31 +22,34 @@ GAN_Minimal: 単純な MLP の条件付き WGAN-GP。共通の 2 段階学習の
 ★1 epoch の定義: 生成器の更新 14 回（= 学習分割 3,363 人を 256 人ずつ 1 巡する回数。ほかのモデルの 1 epoch の更新回数と
   同じ）。生成器の更新の前に critic を 5 回更新し、そのたびに実データのミニバッチを 1 つ取る（実データは 1 epoch で約 5 巡）
 
-学習の流れ（1 回の生成器の更新）:
+学習の流れ（1 回の生成器の更新。opt_g・opt_d = make_optimizer(·, optim)、cfg = OPTIMS[optim]）:
 
 ```mermaid
 flowchart TD
-    RS["real_batches()<br/>ATUS の学習分割のミニバッチ"] --> CR["critic_step × N_CRITIC（5 回）<br/>real = one_hot(sched)、fake = generate_hard(gen, cond).detach()<br/>loss_d = D(fake) − D(real) + GP_WEIGHT · gradient_penalty"]
-    CR --> GS["generator_step<br/>cond = 直前の実データの条件<br/>loss_g = −D(generate_hard(gen, cond))"]
+    RS["real_batches()<br/>ATUS の学習分割のミニバッチ"] --> CR["critic_step × N_CRITIC（5 回）<br/>real = one_hot(sched)、fake = generate_hard(gen, cond).detach()<br/>loss_d = D(fake) − D(real) + GP_WEIGHT · gradient_penalty<br/>cfg.grad_clip があれば clip_grad_norm_ → opt_d.step()"]
+    CR --> GS["generator_loss<br/>cond = 直前の実データの条件<br/>loss_g = −D(generate_hard(gen, cond))<br/>cfg.grad_clip があれば clip_grad_norm_ → opt_g.step()"]
     GS --> VAL["epoch の終わりに val_wasserstein（雑音を固定）<br/>最小なら val 最良として保存"]
 ```
 
 使い方:
     .venv/bin/python src/models/GAN_Minimal/model.py --smoke
     .venv/bin/python src/models/GAN_Minimal/model.py --seed 42 --threads 4
+    .venv/bin/python src/models/GAN_Minimal/model.py --seed 42 --threads 4 --optim adamw
 
 出力:
     outputs/checkpoints/gan_minimal{構成}_final{接尾辞}.pt     最終 epoch（生成器・critic・critic の optimizer）
     outputs/checkpoints/gan_minimal{構成}_valbest{接尾辞}.pt   val 最良
-        {構成} = stage1_tag() = _z16_h222、{接尾辞} は種 42 なら空、それ以外は _s{seed}
+        {構成} = stage1_tag(optim) = _z16_h222{optim の印}、optim の印は adam_wgangp なら空（既存の名前のまま）、
+        adamw なら _adamw、adamw_wgangp なら _adamw_wgangp。{接尾辞} は種 42 なら空、それ以外は _s{seed}
 """
 import argparse
 import copy
+import dataclasses
 import importlib.util
 import math
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -97,7 +106,7 @@ CRITIC_HIDDEN = 256
 CRITIC_COND_DIM = 64
 LEAKY_SLOPE = 0.2
 
-# WGAN-GP の標準
+# WGAN-GP の標準（RCGAN も gg.LR・gg.BETAS として使う）
 LR = 1e-4
 BETAS = (0.0, 0.9)
 N_CRITIC = 5
@@ -109,6 +118,40 @@ SEED: int = lm.SEED                  # 42
 VAL_NOISE_SEED = 0                   # val の Wasserstein 推定の雑音の種（毎回同じにして val を決定的にする）
 GEN_BATCH: int = lm.GEN_BATCH        # 1024
 DEVICE = "cpu"
+
+
+@dataclasses.dataclass(frozen=True)
+class OptimConfig:
+    """生成器と critic に同じ値で使う optimizer の設定
+
+    Attributes:
+        key: --optim で選ぶ名前
+        kind: "adam"（weight decay なし）か "adamw"（weight decay は行列の形のパラメータだけ）
+        lr: 学習率
+        betas: Adam の β
+        weight_decay: AdamW の weight decay（adam では 0）
+        grad_clip: 勾配の L2 ノルムの上限。None なら掛けない
+        tag: 保存名の印。adam_wgangp は空（2026-10-29 の ckpt の名前を変えない）
+    """
+
+    key: str
+    kind: Literal["adam", "adamw"]
+    lr: float
+    betas: tuple[float, float]
+    weight_decay: float
+    grad_clip: float | None
+    tag: str
+
+
+OPTIMS: dict[str, OptimConfig] = {
+    # 2026-10-29 の Stage 1（WGAN-GP の標準）
+    "adam_wgangp": OptimConfig("adam_wgangp", "adam", LR, BETAS, 0.0, None, ""),
+    # 2026-12-18：ほかの手法の Stage 1 と同じ値（LSTM_Aggregate・VAE_Minimal と同じ lr・wd・clip、β は torch の既定）
+    "adamw": OptimConfig("adamw", "adamw", 1e-3, (0.9, 0.999), 0.01, 1.0, "_adamw"),
+    # 2026-12-18：adamw が崩れたときの代わり。学習率と β だけ WGAN-GP の値に戻す
+    "adamw_wgangp": OptimConfig("adamw_wgangp", "adamw", LR, BETAS, 0.01, 1.0, "_adamw_wgangp"),
+}
+DEFAULT_OPTIM = "adam_wgangp"
 
 
 # ============================================================
@@ -190,9 +233,13 @@ class Critic(nn.Module):
         return self.net(torch.cat([x.reshape(x.size(0), -1), c], dim=1)).squeeze(1)
 
 
-def stage1_tag(z_dim: int = Z_DIM, hidden: int = HIDDEN) -> str:
-    """Pre-trained の構成の印（例: _z16_h222）"""
-    return f"_z{z_dim}_h{hidden}"
+def stage1_tag(optim: str = DEFAULT_OPTIM, z_dim: int = Z_DIM, hidden: int = HIDDEN) -> str:
+    """Pre-trained の構成の印（例: adam_wgangp なら _z16_h222、adamw なら _z16_h222_adamw）
+
+    Raises:
+        KeyError: optim が OPTIMS に無いとき
+    """
+    return f"_z{z_dim}_h{hidden}{OPTIMS[optim].tag}"
 
 
 # ============================================================
@@ -247,7 +294,7 @@ def gradient_penalty(critic: Critic, real: torch.Tensor, fake: torch.Tensor, con
 
 
 def critic_step(gen: GANGenerator, critic: Critic, opt_d: torch.optim.Optimizer, cond_idx: torch.Tensor,
-                sched: torch.Tensor) -> dict[str, float]:
+                sched: torch.Tensor, grad_clip: float | None = None) -> dict[str, float]:
     """critic を 1 回更新する: loss_d = mean D(fake) − mean D(real) + GP_WEIGHT · GP
 
     Args:
@@ -256,6 +303,7 @@ def critic_step(gen: GANGenerator, critic: Critic, opt_d: torch.optim.Optimizer,
         opt_d: critic の optimizer
         cond_idx: 実データの条件, dtype=int64, (B, 3)
         sched: 実データの活動, dtype=int64, (B, 96)
+        grad_clip: critic の勾配の L2 ノルムの上限。None なら掛けない（OptimConfig.grad_clip）
 
     Returns:
         記録 {"loss_d", "w_est", "gp"}。w_est = mean D(real) − mean D(fake)（Wasserstein 推定）
@@ -270,6 +318,8 @@ def critic_step(gen: GANGenerator, critic: Critic, opt_d: torch.optim.Optimizer,
     loss_d = d_fake - d_real + GP_WEIGHT * gp
     opt_d.zero_grad(set_to_none=True)
     loss_d.backward()
+    if grad_clip is not None:
+        torch.nn.utils.clip_grad_norm_(critic.parameters(), grad_clip)
     opt_d.step()
     return {"loss_d": loss_d.item(), "w_est": (d_real - d_fake).item(), "gp": gp.item()}
 
@@ -320,9 +370,31 @@ def val_wasserstein(gen: GANGenerator, critic: Critic, loader: DataLoader) -> fl
 # ============================================================
 # 4. 学習と読み込み
 # ============================================================
-def make_optimizer(params: Iterator[nn.Parameter]) -> torch.optim.Optimizer:
-    """WGAN-GP の標準の Adam（学習率 1e-4、β = (0, 0.9)）"""
-    return torch.optim.Adam(params, lr=LR, betas=BETAS)
+def make_optimizer(params: nn.Module | Iterable[nn.Parameter],
+                   optim: str = DEFAULT_OPTIM) -> torch.optim.Optimizer:
+    """OPTIMS[optim] の optimizer を作る。既定は WGAN-GP の標準の Adam（学習率 1e-4、β = (0, 0.9)）
+
+    Note:
+        AdamW の weight decay は行列の形（2 次元以上）のパラメータだけに掛ける（lm.param_groups。LSTM・VAE と同じ）
+
+    Args:
+        params: 更新するモジュール。adam なら parameters() の反復子でもよい（RCGAN はこちらで呼ぶ）
+        optim: OPTIMS のキー, default=DEFAULT_OPTIM="adam_wgangp"
+
+    Returns:
+        Adam か AdamW
+
+    Raises:
+        KeyError: optim が OPTIMS に無いとき
+        TypeError: AdamW なのに params がモジュールでないとき（行列の形かどうかで群に分けるため）
+    """
+    cfg = OPTIMS[optim]
+    if cfg.kind == "adam":
+        plist = params.parameters() if isinstance(params, nn.Module) else params
+        return torch.optim.Adam(plist, lr=cfg.lr, betas=cfg.betas)
+    if not isinstance(params, nn.Module):
+        raise TypeError(f"{optim} は AdamW なのでモジュールを渡す（weight decay を行列の形のパラメータだけに掛けるため）")
+    return torch.optim.AdamW(lm.param_groups(params, cfg.weight_decay), lr=cfg.lr, betas=cfg.betas)
 
 
 def real_batches(loader: DataLoader) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -331,8 +403,8 @@ def real_batches(loader: DataLoader) -> Iterator[tuple[torch.Tensor, torch.Tenso
         yield from loader
 
 
-def train(epochs: int = EPOCHS, seed: int = SEED, device: str = DEVICE,
-          save: bool = True) -> tuple[GANGenerator, Critic, dict[str, list[float]]]:
+def train(epochs: int = EPOCHS, seed: int = SEED, device: str = DEVICE, save: bool = True,
+          optim: str = DEFAULT_OPTIM) -> tuple[GANGenerator, Critic, dict[str, list[float]]]:
     """WGAN-GP を固定の epoch 数だけ学習し、最終 epoch と val 最良の 2 つの ckpt を保存する
 
     Args:
@@ -340,6 +412,7 @@ def train(epochs: int = EPOCHS, seed: int = SEED, device: str = DEVICE,
         seed: 学習の乱数の種, default=SEED=42
         device: 学習するデバイス, default=DEVICE="cpu"
         save: False なら何も保存しない
+        optim: OPTIMS のキー（生成器・critic とも同じ設定）, default=DEFAULT_OPTIM="adam_wgangp"
 
     Returns:
         (最終 epoch の生成器, 最終 epoch の critic, 学習曲線 {"epoch", "loss_d", "w_est", "gp", "loss_g", "val_w", "sec"})
@@ -349,10 +422,11 @@ def train(epochs: int = EPOCHS, seed: int = SEED, device: str = DEVICE,
     """
     if epochs < 1:
         raise ValueError(f"epochs は 1 以上: {epochs}")
+    cfg = OPTIMS[optim]
     torch.manual_seed(seed)
     train_part, val_part = gm.load_split()
     gen, critic = GANGenerator().to(device), Critic().to(device)
-    opt_g, opt_d = make_optimizer(gen.parameters()), make_optimizer(critic.parameters())
+    opt_g, opt_d = make_optimizer(gen, optim), make_optimizer(critic, optim)
     reals = real_batches(gm.make_loader(train_part, shuffle=True))
     val_loader = gm.make_loader(val_part, shuffle=False)
     n_gen = sum(p.numel() for p in gen.parameters())
@@ -372,10 +446,12 @@ def train(epochs: int = EPOCHS, seed: int = SEED, device: str = DEVICE,
             for _ in range(N_CRITIC):
                 cond_idx, sched, _ = next(reals)
                 cond_idx, sched = cond_idx.to(device), sched.to(device)
-                log = critic_step(gen, critic, opt_d, cond_idx, sched)
+                log = critic_step(gen, critic, opt_d, cond_idx, sched, cfg.grad_clip)
             loss_g = generator_loss(gen, critic, cond_idx)
             opt_g.zero_grad(set_to_none=True)
             loss_g.backward()
+            if cfg.grad_clip is not None:
+                torch.nn.utils.clip_grad_norm_(gen.parameters(), cfg.grad_clip)
             opt_g.step()
             logs.append({**log, "loss_g": loss_g.item()})
         val_w = val_wasserstein(gen, critic, val_loader)
@@ -393,9 +469,10 @@ def train(epochs: int = EPOCHS, seed: int = SEED, device: str = DEVICE,
     if save:
         assert best is not None
         extra = {"epochs": epochs, "history": history, "best_epoch": best_epoch, "best_val": best_val}
-        save_ckpt(snapshot(gen, critic, opt_d), ckpt_path(seed, "final"), seed, {**extra, "epoch": epochs})
-        save_ckpt(best, ckpt_path(seed, "valbest"), seed, {**extra, "epoch": best_epoch})
-        print(f"saved {ckpt_path(seed, 'final')} と {ckpt_path(seed, 'valbest')}")
+        final_path, best_path = ckpt_path(seed, "final", optim), ckpt_path(seed, "valbest", optim)
+        save_ckpt(snapshot(gen, critic, opt_d), final_path, seed, {**extra, "epoch": epochs}, optim)
+        save_ckpt(best, best_path, seed, {**extra, "epoch": best_epoch}, optim)
+        print(f"saved {final_path} と {best_path}")
     gen.eval()
     critic.eval()
     return gen, critic, history
@@ -407,18 +484,24 @@ def snapshot(gen: GANGenerator, critic: Critic, opt_d: torch.optim.Optimizer) ->
             "critic_optimizer": copy.deepcopy(opt_d.state_dict())}
 
 
-def save_ckpt(state: dict[str, Any], path: Path, seed: int, extra: dict[str, Any] | None = None) -> None:
-    """snapshot の状態と出所の記録（config）を保存する"""
+def save_ckpt(state: dict[str, Any], path: Path, seed: int, extra: dict[str, Any] | None = None,
+              optim: str = DEFAULT_OPTIM) -> None:
+    """snapshot の状態と出所の記録（config）を保存する。config["optim"] は OptimConfig の中身を辞書にしたもの"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = OPTIMS[optim]
     config: dict[str, Any] = {"z_dim": Z_DIM, "hidden": HIDDEN, "n_critic": N_CRITIC, "gp_weight": GP_WEIGHT,
-                              "lr": LR, "betas": BETAS, "seed": seed}
+                              "lr": cfg.lr, "betas": cfg.betas, "seed": seed, "optim": dataclasses.asdict(cfg)}
     if extra is not None:
         config.update(extra)
     torch.save({**state, "config": config}, path)
 
 
 def load_ckpt(path: Path, device: str = DEVICE) -> tuple[GANGenerator, Critic, dict[str, Any]]:
-    """save_ckpt の逆。(生成器, critic, critic の optimizer の state_dict) を返す（どちらも eval モード）"""
+    """save_ckpt の逆。(生成器, critic, critic の optimizer の state_dict) を返す（どちらも eval モード）
+
+    Note:
+        critic の optimizer は state_dict だけを返す。作り直すときは ckpt_optim(path) の設定で make_optimizer を呼ぶ
+    """
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     gen, critic = GANGenerator().to(device), Critic().to(device)
     gen.load_state_dict(ckpt["generator"])
@@ -426,15 +509,22 @@ def load_ckpt(path: Path, device: str = DEVICE) -> tuple[GANGenerator, Critic, d
     return gen.eval(), critic.eval(), ckpt["critic_optimizer"]
 
 
-def ckpt_path(seed: int, variant: Variant) -> Path:
-    """ckpt のパス（例: 種 42 の最終 epoch は gan_minimal_z16_h222_final.pt）
+def ckpt_optim(path: Path) -> str:
+    """ckpt を作った optimizer の OPTIMS のキー。2026-10-29 の ckpt は config に optim が無いので adam_wgangp"""
+    config = torch.load(path, map_location="cpu", weights_only=False)["config"]
+    return str(config["optim"]["key"]) if "optim" in config else DEFAULT_OPTIM
+
+
+def ckpt_path(seed: int, variant: Variant, optim: str = DEFAULT_OPTIM) -> Path:
+    """ckpt のパス（例: 種 42 の最終 epoch は gan_minimal_z16_h222_final.pt、adamw なら gan_minimal_z16_h222_adamw_final.pt）
 
     Raises:
         ValueError: variant が VARIANTS に無いとき
+        KeyError: optim が OPTIMS に無いとき
     """
     if variant not in VARIANTS:
         raise ValueError(f"variant は {VARIANTS} のどれか: {variant}")
-    stem = f"{MODEL_SAVE_PATH.stem}{stage1_tag()}_{variant}{lm.run_suffix(seed)}"
+    stem = f"{MODEL_SAVE_PATH.stem}{stage1_tag(optim)}_{variant}{lm.run_suffix(seed)}"
     return MODEL_SAVE_PATH.with_name(f"{stem}{MODEL_SAVE_PATH.suffix}")
 
 
@@ -460,9 +550,9 @@ def group_pool(gen: GANGenerator, n_per_group: int, seed: int) -> IntArr:
 # ============================================================
 # 6. CLI
 # ============================================================
-def smoke(device: str = DEVICE) -> None:
+def smoke(device: str = DEVICE, optim: str = DEFAULT_OPTIM) -> None:
     """2 epoch 学習し、生成の形を確かめる（何も保存しない）"""
-    gen, _, history = train(epochs=2, device=device, save=False)
+    gen, _, history = train(epochs=2, device=device, save=False, optim=optim)
     assert len(history["val_w"]) == 2 and all(math.isfinite(v) for v in history["val_w"])
     pool = group_pool(gen, 2, seed=0)
     assert pool.shape == (D_GROUPS, 2, NUM_SLOTS) and 0 <= pool.min() and pool.max() < NUM_ACT
@@ -476,15 +566,20 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=EPOCHS)
     ap.add_argument("--device", choices=("cpu", "mps", "cuda"), default=DEVICE)
     ap.add_argument("--threads", type=int, default=0, help="CPU の計算のスレッド数。0 なら torch の既定")
+    ap.add_argument("--optim", choices=tuple(OPTIMS), default=DEFAULT_OPTIM,
+                    help="生成器・critic の optimizer（adam_wgangp = 2026-10-29 の設定、adamw = ほかの手法と同じ）")
     ap.add_argument("--smoke", action="store_true")
     args = ap.parse_args()
     if args.threads > 0:
         torch.set_num_threads(args.threads)
     if args.smoke:
-        smoke(args.device)
+        smoke(args.device, args.optim)
         return
-    print(f"[config] seed={args.seed} epochs={args.epochs} device={args.device}")
-    train(epochs=args.epochs, seed=args.seed, device=args.device)
+    final_path = ckpt_path(args.seed, "final", args.optim)
+    if final_path.exists():
+        raise FileExistsError(f"{final_path} が既にある（上書きしない）。消すか別の --optim・--seed で回す")
+    print(f"[config] seed={args.seed} epochs={args.epochs} device={args.device} optim={OPTIMS[args.optim]}")
+    train(epochs=args.epochs, seed=args.seed, device=args.device, optim=args.optim)
 
 
 if __name__ == "__main__":

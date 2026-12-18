@@ -98,6 +98,10 @@ ARMS: dict[str, Arm] = {
     # 補足（2026-12-04 のユーザー決定）：LSTM と同じ条件の GRU。比較モデルではなく、LSTM の結果が
     # セル特有でないことの確認に使う。Stage 2 は 2026-11-04 に回したもの（LSTM と同じ設定）
     "gru_minimal": Arm(sc.Stage2Settings(), "cpu"),
+    # 2026-12-18 のユーザー決定：GAN の Stage 1 をほかの手法と同じ AdamW で回し直したもの（最終 epoch から）。
+    # adamw_wgangp は adamw が崩れたときの代わり（学習率と β だけ WGAN-GP の値）。Stage 2 は共通の既定（λ 0.01・ω 1）
+    "gan_minimal_adamw_final": Arm(sc.Stage2Settings(), "cpu"),
+    "gan_minimal_adamw_wgangp_final": Arm(sc.Stage2Settings(), "cpu"),
 }
 CPU_MODELS: tuple[str, ...] = ("lstm", "vae_minimal", "gan_minimal_final", "gru_minimal")
 

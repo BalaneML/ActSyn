@@ -77,7 +77,8 @@ flowchart TD
 
     フラグ:
         --model M        モデル（MODEL_ADAPTERS のキー: lstm / gru_minimal / vae_minimal / ddpm_minimal /
-                         gan_minimal_final / gan_minimal_valbest / rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup /
+                         gan_minimal_final / gan_minimal_valbest / gan_minimal_adamw_final / gan_minimal_adamw_wgangp_final /
+                         rcgan_final / rcgan_valbest / rcgan_ch64 / crnngan / timegan / timegan_sup /
                          rcgan_{bce,wgan}_ch{128,64} /
                          attn_lstm / attn_gru / attn_{lstm,gru}_dot / attn_{lstm,gru}_multihead /
                          advft_lstm_none / advft_gan_none / advft_gan_adv / advft_gan_fm / advft_pf_none / advft_pf_pf）
@@ -182,6 +183,9 @@ MODEL_ADAPTERS: dict[str, Path] = {
     # GAN は Stage 1 の 2 つの ckpt（最終 epoch・val 最良）を別の名前で登録する
     "gan_minimal_final": REPO_ROOT / "src" / "models" / "GAN_Minimal" / "stage2_adapter.py",
     "gan_minimal_valbest": REPO_ROOT / "src" / "models" / "GAN_Minimal" / "stage2_adapter.py",
+    # GAN の Stage 1 を AdamW で回し直したもの（2026-12-18）。adamw_wgangp は崩れたときの代わり
+    "gan_minimal_adamw_final": REPO_ROOT / "src" / "models" / "GAN_Minimal" / "stage2_adapter.py",
+    "gan_minimal_adamw_wgangp_final": REPO_ROOT / "src" / "models" / "GAN_Minimal" / "stage2_adapter.py",
     # P01 RCGAN（再帰型の条件付き WGAN-GP、2026-12-05）。GAN と同じく 2 つの ckpt を別の名前で登録する
     "rcgan_final": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
     "rcgan_valbest": REPO_ROOT / "src" / "models" / "RCGAN" / "stage2_adapter.py",
