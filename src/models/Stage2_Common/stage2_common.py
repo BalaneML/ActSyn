@@ -201,6 +201,9 @@ MODEL_ADAPTERS: dict[str, Path] = {
     **{name: REPO_ROOT / "src" / "models" / "AttentionRNN" / "stage2_adapter.py"
        for name in ("attn_lstm", "attn_gru", "attn_lstm_dot", "attn_gru_dot",
                     "attn_lstm_multihead", "attn_gru_multihead")},
+    # アブレーション A4「第一段階なし」（2026-12-18、docs/Stage2_ablation_plan.md）。attn_lstm と同じ構成を
+    # 乱数の初期値から始める
+    "attn_lstm_scratch": REPO_ROOT / "src" / "models" / "AttentionRNN" / "stage2_adapter.py",
     # P07 敵対的損失つきの Stage 2（2026-12-06）。advft_{始め方}_{敵対的損失}。始め方 lstm = LSTM の Pre-trained を写した
     # 生成器、gan = P02 の敵対的学習の後、pf = Professor Forcing の学習の後。敵対的損失 none / adv / fm / pf
     **{name: REPO_ROOT / "src" / "models" / "AdversarialFT" / "stage2_adapter.py"

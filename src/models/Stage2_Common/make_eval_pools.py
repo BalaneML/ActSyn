@@ -31,8 +31,9 @@ flowchart TD
     .venv/bin/python src/models/Stage2_Common/make_eval_pools.py --model ddpm_minimal --stage both --device cuda
 
     フラグ:
-        --model M      ARMS か CANDIDATE_ARMS のキー、または all_cpu（LSTM・VAE・GAN・GRU をまとめて）・
-                       candidates（CANDIDATE_ARMS をまとめて。各 Arm の stages だけ作る）
+        --model M      ARMS・CANDIDATE_ARMS・ABLATION_ARMS のキー、または all_cpu（LSTM・VAE・GAN・GRU をまとめて）・
+                       candidates（CANDIDATE_ARMS をまとめて。各 Arm の stages だけ作る）・
+                       ablation（ABLATION_ARMS をまとめて、第二段階のアブレーション）
         --stage S      pre（Pre-trained）/ fine（Fine-tuned）/ both
         --seed S       種（既定 42）
         --device D     生成の計算場所。★保存済みの率と完全一致させるには、元の採点と同じ計算場所にする
@@ -131,6 +132,22 @@ CANDIDATE_ARMS: dict[str, Arm] = {
                                   model="attn_lstm", stages=("fine",)),
 }
 
+# 第二段階のアブレーション（2026-12-18、docs/Stage2_ablation_plan.md）。P08 から要素を 1 つだけ変える。
+# CANDIDATE_ARMS と分けるのは、--model candidates と eval_candidates の一覧に入れないため。
+# Pre-trained は attn_lstm・lstm のものと同じ、A4 は Pre-trained が無いので fine だけ
+ABLATION_ARMS: dict[str, Arm] = {
+    "abl_a1_onehot": Arm(sc.Stage2Settings(agg_weight="var", gnb_alpha=0.3), "cpu",
+                         model="attn_lstm", stages=("fine",)),                     # A1 集計量を式 7 に
+    "abl_a2_omega1": Arm(sc.Stage2Settings(agg_rate="prob", gnb_alpha=0.3), "cpu",
+                         model="attn_lstm", stages=("fine",)),                     # A2 ω = 1
+    "abl_a3_lam0": Arm(sc.Stage2Settings(lam=0.0, agg_weight="var", agg_rate="prob"), "cpu",
+                       model="attn_lstm", stages=("fine",)),                       # A3 λ = 0
+    "abl_a4_scratch": Arm(sc.Stage2Settings(agg_weight="var", agg_rate="prob", gnb_alpha=0.3), "cpu",
+                          model="attn_lstm_scratch", stages=("fine",)),            # A4 第一段階なし
+    "abl_a5_lstm": Arm(sc.Stage2Settings(agg_weight="var", agg_rate="prob", gnb_alpha=0.3), "cpu",
+                       model="lstm", stages=("fine",)),                            # A5 注意なし
+}
+
 
 def arm_of(name: str) -> Arm:
     """ARMS か CANDIDATE_ARMS の Arm
@@ -142,6 +159,8 @@ def arm_of(name: str) -> Arm:
         return ARMS[name]
     if name in CANDIDATE_ARMS:
         return CANDIDATE_ARMS[name]
+    if name in ABLATION_ARMS:
+        return ABLATION_ARMS[name]
     raise KeyError(f"Arm が無い: {name}")
 
 
@@ -180,13 +199,20 @@ def pool_path(stem_: str) -> Path:
     return POOL_DIR / f"{stem_}_pool.npz"
 
 
-def stage1_ckpt_path(adapter: sc.Stage2Adapter) -> Path:
+def stage1_ckpt_path(adapter: sc.Stage2Adapter) -> Path | None:
     """Pre-trained の ckpt のパス（adapter.config() の stage1_ckpt は名前だけなので、CKPT_ROOT に付ける）
+
+    Returns:
+        ckpt のパス。Stage 1 を通さず乱数の初期値から始めた adapter（stage1_ckpt = "none"、
+        アブレーション A4 の attn_lstm_scratch）では None
 
     Raises:
         FileNotFoundError: ckpt が無いとき
     """
-    path = sc.CKPT_ROOT / str(adapter.config()["stage1_ckpt"])
+    name = str(adapter.config()["stage1_ckpt"])
+    if name == "none":
+        return None
+    path = sc.CKPT_ROOT / name
     if not path.exists():
         raise FileNotFoundError(f"Pre-trained の ckpt が無い: {path}")
     return path
@@ -228,13 +254,15 @@ def check_fresh(path: Path) -> bool:
 
     Returns:
         元の ckpt（Pre-trained と、fine なら Fine-tuned）の SHA-256 がすべて保存時と同じなら True。
-        ckpt が手元に無ければ False
+        ckpt が手元に無ければ False。Pre-trained の ckpt が空文字（乱数の初期値から始めた Arm）なら照合しない
     """
     with np.load(path) as z:
         pairs = [(str(z["stage1_ckpt"]), str(z["stage1_sha256"]))]
         if str(z["stage"]) == "fine":
             pairs.append((str(z["stage2_ckpt"]), str(z["stage2_sha256"])))
     for rel, digest in pairs:
+        if rel == "":
+            continue
         ckpt = sc.REPO_ROOT / rel
         if not ckpt.exists() or sha256_of(ckpt) != digest:
             return False
@@ -309,7 +337,8 @@ def make_pool(name: str, stage: str, seed: int, device: str, overwrite: bool = F
     meta: dict[str, Any] = {
         "stage": stage, "model": name, "seed": seed, "device": device,
         "n_per_group": sc.EVAL_N, "pool_seed": sc.EVAL_SEED,
-        "stage1_ckpt": rel_to_repo(s1), "stage1_sha256": sha256_of(s1),
+        "stage1_ckpt": "" if s1 is None else rel_to_repo(s1),
+        "stage1_sha256": "" if s1 is None else sha256_of(s1),
         "stage2_ckpt": "" if s2 is None else rel_to_repo(s2),
         "stage2_sha256": "" if s2 is None else sha256_of(s2),
     }
@@ -324,7 +353,8 @@ def make_pool(name: str, stage: str, seed: int, device: str, overwrite: bool = F
 def build_parser() -> argparse.ArgumentParser:
     """CLI の引数の定義"""
     ap = argparse.ArgumentParser(description="共通 Stage 2 の評価のプール（個票）を作り直して保存する")
-    ap.add_argument("--model", choices=(*ARMS, *CANDIDATE_ARMS, "all_cpu", "candidates"), required=True)
+    ap.add_argument("--model", choices=(*ARMS, *CANDIDATE_ARMS, *ABLATION_ARMS, "all_cpu", "candidates", "ablation"),
+                    required=True)
     ap.add_argument("--stage", choices=(*STAGES, "both"), default="both")
     ap.add_argument("--seed", type=int, default=sc.SEED)
     ap.add_argument("--device", choices=sc.DEVICES, default="cpu")
@@ -347,6 +377,8 @@ def main() -> None:
         models: tuple[str, ...] = CPU_MODELS
     elif args.model == "candidates":
         models = tuple(CANDIDATE_ARMS)
+    elif args.model == "ablation":
+        models = tuple(ABLATION_ARMS)
     else:
         models = (args.model,)
     stages = STAGES if args.stage == "both" else (args.stage,)
